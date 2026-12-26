@@ -1,9 +1,9 @@
 import { DurableObject } from "cloudflare:workers";
 import { makeEnvelope, type PlannedStep, type VestaEnvelope } from "./protocol";
 import {
+  decideNextStepWithFailover,
   listConfiguredProviders,
-  planWithFailover,
-  synthesizeWithFailover,
+  type ChatTurn,
   type RouterEnv,
   type StepObservation,
 } from "./router";
@@ -22,13 +22,14 @@ interface SocketMeta {
 interface ActiveTask {
   taskId: string;
   command: string;
-  initialMessage: string;
-  steps: PlannedStep[];
-  currentIndex: number;
+  stepCount: number;
+  pendingStep: PlannedStep | null;
   awaitingApprovalId: string | null;
   observations: StepObservation[];
   startedAt: number;
 }
+
+const MAX_STEPS = 12;
 
 function timingSafeEqualStr(a: string, b: string): boolean {
   const enc = new TextEncoder();
@@ -36,10 +37,83 @@ function timingSafeEqualStr(a: string, b: string): boolean {
   const bb = enc.encode(b);
   if (ab.length !== bb.length) return false;
   let diff = 0;
-  for (let i = 0; i < ab.length; i++) {
-    diff |= ab[i] ^ bb[i];
-  }
+  for (let i = 0; i < ab.length; i++) diff |= ab[i] ^ bb[i];
   return diff === 0;
+}
+
+function isSafePublicUrl(rawUrl: string): boolean {
+  try {
+    const u = new URL(rawUrl);
+    if (u.protocol !== "https:" && u.protocol !== "http:") return false;
+    const h = u.hostname.toLowerCase();
+    if (h === "localhost" || h.endsWith(".local") || h.endsWith(".internal")) return false;
+    if (/^(127\.|10\.|0\.|169\.254\.|192\.168\.)/.test(h)) return false;
+    if (/^172\.(1[6-9]|2\d|3[01])\./.test(h)) return false;
+    if (h.startsWith("[") || h.includes(":")) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function runEdgeWebFetch(urlStr: string): Promise<{ ok: boolean; detail: string }> {
+  if (!isSafePublicUrl(urlStr)) {
+    return { ok: false, detail: "Blocked non-public or invalid URL." };
+  }
+  const res = await fetch(urlStr, {
+    redirect: "manual",
+    headers: { "User-Agent": "VESTA-NECTRRA/0.3 (+personal-agent)" },
+  });
+  if (res.status >= 300 && res.status < 400) {
+    const loc = res.headers.get("location");
+    if (!loc) return { ok: false, detail: `Redirect ${res.status} without location.` };
+    const nextUrl = new URL(loc, urlStr).toString();
+    if (!isSafePublicUrl(nextUrl)) return { ok: false, detail: "Blocked redirect to non-public URL." };
+    const r2 = await fetch(nextUrl, {
+      redirect: "manual",
+      headers: { "User-Agent": "VESTA-NECTRRA/0.3 (+personal-agent)" },
+    });
+    const text = (await r2.text()).replace(/<script[\s\S]*?<\/script>/gi, " ").replace(/<style[\s\S]*?<\/style>/gi, " ").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+    return { ok: r2.ok, detail: `HTTP ${r2.status} (${nextUrl}): ${text.slice(0, 5_000)}` };
+  }
+  const raw = await res.text();
+  const clean = raw
+    .replace(/<script[\s\S]*?<\/script>/gi, " ")
+    .replace(/<style[\s\S]*?<\/style>/gi, " ")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  return { ok: res.ok, detail: `HTTP ${res.status}: ${clean.slice(0, 5_000)}` };
+}
+
+async function runEdgeGitHubApi(
+  params: Record<string, unknown>,
+  token?: string
+): Promise<{ ok: boolean; detail: string }> {
+  const method = String(params.method ?? "GET").toUpperCase();
+  const path = String(params.path ?? "");
+  if (!/^\/(repos|user|search)\//.test(path) && path !== "/user") {
+    return { ok: false, detail: "Only /user, /repos/*, and /search/* GitHub paths are allowed." };
+  }
+  if (method !== "GET" && !token) {
+    return { ok: false, detail: "Add GITHUB_TOKEN secret in Cloudflare to perform write actions on GitHub." };
+  }
+
+  const headers: Record<string, string> = {
+    Accept: "application/vnd.github+json",
+    "User-Agent": "VESTA-NECTRRA/0.3",
+    "X-GitHub-Api-Version": "2022-11-28",
+  };
+  if (token) headers.Authorization = `Bearer ${token}`;
+  if (params.body && method !== "GET") headers["Content-Type"] = "application/json";
+
+  const res = await fetch(`https://api.github.com${path}`, {
+    method,
+    headers,
+    body: params.body && method !== "GET" ? JSON.stringify(params.body) : undefined,
+  });
+  const text = await res.text();
+  return { ok: res.ok, detail: `GitHub HTTP ${res.status}: ${text.slice(0, 5_500)}` };
 }
 
 export class VestaSessionDO extends DurableObject<Env> {
@@ -63,26 +137,29 @@ export class VestaSessionDO extends DurableObject<Env> {
     `);
   }
 
-  private getActiveTask(): ActiveTask | null {
-    const rows = this.ctx.storage.sql.exec("SELECT v FROM kv WHERE k = 'active_task'").toArray();
+  private getKv<T>(key: string, fallback: T): T {
+    const rows = this.ctx.storage.sql.exec("SELECT v FROM kv WHERE k = ?", key).toArray();
     const row = rows[0] as { v?: string } | undefined;
-    if (!row?.v) return null;
+    if (!row?.v) return fallback;
     try {
-      return JSON.parse(row.v) as ActiveTask;
+      return JSON.parse(row.v) as T;
     } catch {
-      return null;
+      return fallback;
     }
   }
 
-  private saveActiveTask(task: ActiveTask | null): void {
-    if (!task) {
-      this.ctx.storage.sql.exec("DELETE FROM kv WHERE k = 'active_task'");
+  private setKv(key: string, value: unknown): void {
+    if (value === null) {
+      this.ctx.storage.sql.exec("DELETE FROM kv WHERE k = ?", key);
       return;
     }
-    this.ctx.storage.sql.exec(
-      "INSERT OR REPLACE INTO kv (k, v) VALUES ('active_task', ?)",
-      JSON.stringify(task)
-    );
+    this.ctx.storage.sql.exec("INSERT OR REPLACE INTO kv (k, v) VALUES (?, ?)", key, JSON.stringify(value));
+  }
+
+  private pushHistory(role: "user" | "vesta", text: string): void {
+    const hist = this.getKv<ChatTurn[]>("history", []);
+    hist.push({ role, text: text.slice(0, 400) });
+    this.setKv("history", hist.slice(-10));
   }
 
   private logAudit(eventType: string, riskTier: number, summary: string): void {
@@ -96,11 +173,11 @@ export class VestaSessionDO extends DurableObject<Env> {
     );
   }
 
-  private send(ws: WebSocket, envMsg: VestaEnvelope): void {
+  private send(ws: WebSocket, msg: VestaEnvelope): void {
     try {
-      ws.send(JSON.stringify(envMsg));
+      ws.send(JSON.stringify(msg));
     } catch {
-      // Socket closed
+      // Closed socket
     }
   }
 
@@ -110,21 +187,18 @@ export class VestaSessionDO extends DurableObject<Env> {
     }
     const pair = new WebSocketPair();
     const [client, server] = Object.values(pair);
-
     this.ctx.acceptWebSocket(server);
     server.serializeAttachment({
       authenticated: false,
       deviceId: "",
       supportsClosedLoop: false,
     } satisfies SocketMeta);
-
     return new Response(null, { status: 101, webSocket: client });
   }
 
   async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
     const raw = typeof message === "string" ? message : new TextDecoder().decode(message);
     let envelope: VestaEnvelope<Record<string, unknown>>;
-
     try {
       envelope = JSON.parse(raw) as VestaEnvelope<Record<string, unknown>>;
     } catch {
@@ -151,19 +225,14 @@ export class VestaSessionDO extends DurableObject<Env> {
         return;
       }
 
-      ws.serializeAttachment({
-        authenticated: true,
-        deviceId,
-        supportsClosedLoop,
-      } satisfies SocketMeta);
-
+      ws.serializeAttachment({ authenticated: true, deviceId, supportsClosedLoop } satisfies SocketMeta);
       const providers = listConfiguredProviders(this.env);
-      this.logAudit("AUTH_OK", 0, `Paired device: ${deviceId} (closedLoop=${supportsClosedLoop})`);
+      this.logAudit("AUTH_OK", 0, `Paired ${deviceId} (closedLoop=${supportsClosedLoop})`);
       this.send(
         ws,
         makeEnvelope("READY", {
           server: "vesta-core-edge",
-          version: "0.2.0",
+          version: "0.3.0",
           activeTier: providers.length ? "T1" : "T0",
           providers: providers.length ? providers : ["local-reflex"],
         })
@@ -179,71 +248,67 @@ export class VestaSessionDO extends DurableObject<Env> {
     if (envelope.type === "KILL_SWITCH") {
       this.activeAbort?.abort("kill_switch");
       this.activeAbort = null;
-      this.saveActiveTask(null);
-      this.logAudit("KILL_SWITCH", 1, "User triggered emergency stop");
-      this.send(ws, makeEnvelope("STATE_UPDATE", { state: "STOPPED", reason: "kill_switch" }));
+      this.setKv("active_task", null);
+      this.logAudit("KILL_SWITCH", 1, "Emergency stop triggered");
+      this.send(ws, makeEnvelope("STATE_UPDATE", { state: "STOPPED", reason: "kill_switch", spokenText: "Stopped." }));
       return;
     }
 
     if (envelope.type === "INTERRUPT") {
       this.activeAbort?.abort("interrupt");
       this.activeAbort = null;
-      this.saveActiveTask(null);
-      this.logAudit("INTERRUPT", 0, String(envelope.payload?.note ?? "User interrupted task"));
-      this.send(ws, makeEnvelope("STATE_UPDATE", { state: "LISTENING", reason: "user_interrupt" }));
+      this.setKv("active_task", null);
+      this.logAudit("INTERRUPT", 0, String(envelope.payload?.note ?? "User interrupted"));
+      this.send(ws, makeEnvelope("STATE_UPDATE", { state: "LISTENING", reason: "user_interrupt", spokenText: "Listening." }));
       return;
     }
 
     if (envelope.type === "UI_TREE_DIFF") {
-      this.latestUiContext = JSON.stringify(envelope.payload ?? {});
+      this.latestUiContext = String(envelope.payload?.screen ?? JSON.stringify(envelope.payload ?? {})).slice(0, 5_000);
       return;
     }
 
     if (envelope.type === "APPROVAL_DECISION") {
       const approvalId = String(envelope.payload?.approvalId ?? "");
       const approved = Boolean(envelope.payload?.approved);
-      const task = this.getActiveTask();
-      if (!task || task.awaitingApprovalId !== approvalId) return;
+      const task = this.getKv<ActiveTask | null>("active_task", null);
+      if (!task || task.awaitingApprovalId !== approvalId || !task.pendingStep) return;
 
-      const step = task.steps[task.currentIndex];
+      const step = task.pendingStep;
       task.awaitingApprovalId = null;
 
       if (!approved) {
-        this.saveActiveTask(null);
-        this.logAudit("APPROVAL_DENIED", 2, step?.title ?? "step");
-        this.send(ws, makeEnvelope("STATE_UPDATE", { state: "IDLE", reason: "user_denied" }));
-        this.send(
-          ws,
-          makeEnvelope("TASK_COMPLETE", {
-            taskId: task.taskId,
-            verified: false,
-            summary: `Cancelled before Tier-2 step: ${step?.title ?? "action"}.`,
-            totalMs: Date.now() - task.startedAt,
-          })
-        );
+        this.setKv("active_task", null);
+        this.logAudit("APPROVAL_DENIED", 2, step.title);
+        const msg = `Cancelled before Tier-2 action: ${step.title}.`;
+        this.pushHistory("vesta", msg);
+        this.send(ws, makeEnvelope("STATE_UPDATE", { state: "IDLE", spokenText: "Cancelled." }));
+        this.send(ws, makeEnvelope("TASK_COMPLETE", { taskId: task.taskId, verified: false, summary: msg, spokenText: "Cancelled.", totalMs: Date.now() - task.startedAt }));
         return;
       }
 
-      this.logAudit("APPROVAL_GRANTED", 2, step?.title ?? "step");
-      this.saveActiveTask(task);
-      this.dispatchCurrentStep(ws, task, true);
+      this.logAudit("APPROVAL_GRANTED", 2, step.title);
+      this.setKv("active_task", task);
+      await this.executeOrDispatchStep(ws, task, step, true, meta.supportsClosedLoop);
       return;
     }
 
     if (envelope.type === "ACTION_RESULT") {
-      const task = this.getActiveTask();
+      const task = this.getKv<ActiveTask | null>("active_task", null);
       if (!task) return;
-
       const taskId = String(envelope.payload?.taskId ?? "");
-      const stepId = String(envelope.payload?.stepId ?? "");
       if (taskId && taskId !== task.taskId) return;
 
-      const step = task.steps[task.currentIndex];
-      if (!step || (stepId && step.stepId !== stepId)) return;
+      const step = task.pendingStep;
+      if (!step) return;
 
       const ok = Boolean(envelope.payload?.ok);
       const latencyMs = Number(envelope.payload?.latencyMs ?? 0);
       const detail = String(envelope.payload?.detail ?? "");
+
+      if (step.action === "read_screen" && ok) {
+        this.latestUiContext = detail.slice(0, 5_000);
+      }
 
       task.observations.push({
         stepId: step.stepId,
@@ -254,6 +319,9 @@ export class VestaSessionDO extends DurableObject<Env> {
         latencyMs,
         detail: detail.slice(0, 6_000),
       });
+      task.pendingStep = null;
+      task.stepCount += 1;
+      this.setKv("active_task", task);
 
       this.send(
         ws,
@@ -265,116 +333,147 @@ export class VestaSessionDO extends DurableObject<Env> {
           driver: step.driver,
           riskTier: step.riskTier,
           latencyMs,
-          detail: detail.slice(0, 500),
+          detail: detail.slice(0, 400),
         })
       );
 
-      task.currentIndex += 1;
-      this.saveActiveTask(task);
-
-      if (task.currentIndex < task.steps.length) {
-        this.dispatchCurrentStep(ws, task, false);
-        return;
-      }
-
-      await this.finishTaskWithSynthesis(ws, task);
+      await this.runLoopTick(ws, task, meta.supportsClosedLoop);
       return;
     }
 
     if (envelope.type === "USER_COMMAND") {
       const command = String(envelope.payload?.command ?? "").trim();
-      if (!command) {
-        this.send(ws, makeEnvelope("ERROR", { code: "EMPTY_COMMAND", message: "Command is empty" }));
-        return;
-      }
+      if (!command) return;
 
       this.activeAbort?.abort("replaced");
-      const abort = new AbortController();
-      this.activeAbort = abort;
-
-      const taskId = crypto.randomUUID();
-      const startedAt = Date.now();
-      this.send(ws, makeEnvelope("STATE_UPDATE", { state: "PLANNING", taskId }));
-
-      try {
-        const plan = await planWithFailover(command, this.latestUiContext, this.env, abort.signal);
-        if (abort.signal.aborted) return;
-
-        this.logAudit("PLAN_CREATED", 0, `[${plan.tier}/${plan.provider}:${plan.model}] ${plan.objectiveSummary}`);
-        this.send(
-          ws,
-          makeEnvelope("STEP_UPDATE", {
-            taskId,
-            stepId: "plan",
-            phase: "PLAN",
-            title: plan.objectiveSummary,
-            tier: plan.tier,
-            provider: plan.provider,
-            model: plan.model,
-            latencyMs: plan.latencyMs,
-            detail: plan.responseMessage,
-          })
-        );
-
-        const hasRiskyStep = plan.steps.some((s) => s.riskTier === 2);
-        const task: ActiveTask = {
-          taskId,
-          command,
-          initialMessage: plan.responseMessage,
-          steps: plan.steps,
-          currentIndex: 0,
-          awaitingApprovalId: null,
-          observations: [],
-          startedAt,
-        };
-
-        // Backwards compatibility for v0.1 APK that does not yet report ACTION_RESULT
-        if (!meta.supportsClosedLoop && !hasRiskyStep) {
-          this.saveActiveTask(null);
-          this.send(ws, makeEnvelope("STATE_UPDATE", { state: "IDLE", taskId }));
-          this.send(
-            ws,
-            makeEnvelope("TASK_COMPLETE", {
-              taskId,
-              verified: true,
-              summary: plan.responseMessage,
-              totalMs: Date.now() - startedAt,
-            })
-          );
-          return;
-        }
-
-        this.saveActiveTask(task);
-        this.dispatchCurrentStep(ws, task, false);
-      } catch (err) {
-        if (abort.signal.aborted) return;
-        this.saveActiveTask(null);
-        this.send(ws, makeEnvelope("STATE_UPDATE", { state: "ERROR", taskId }));
-        this.send(
-          ws,
-          makeEnvelope("ERROR", {
-            code: "PLAN_FAILED",
-            message: err instanceof Error ? err.message : String(err),
-          })
-        );
-      } finally {
-        if (this.activeAbort === abort) this.activeAbort = null;
-      }
+      const task: ActiveTask = {
+        taskId: crypto.randomUUID(),
+        command,
+        stepCount: 0,
+        pendingStep: null,
+        awaitingApprovalId: null,
+        observations: [],
+        startedAt: Date.now(),
+      };
+      this.pushHistory("user", command);
+      this.setKv("active_task", task);
+      await this.runLoopTick(ws, task, meta.supportsClosedLoop);
     }
   }
 
-  private dispatchCurrentStep(ws: WebSocket, task: ActiveTask, approvedCurrent: boolean): void {
-    const step = task.steps[task.currentIndex];
-    if (!step) {
-      void this.finishTaskWithSynthesis(ws, task);
+  private async runLoopTick(ws: WebSocket, task: ActiveTask, supportsClosedLoop: boolean): Promise<void> {
+    if (task.stepCount >= MAX_STEPS) {
+      this.setKv("active_task", null);
+      const msg = "Reached the 12-step safety limit. Tell me if you want me to continue from here.";
+      this.pushHistory("vesta", msg);
+      this.send(ws, makeEnvelope("STATE_UPDATE", { state: "IDLE", taskId: task.taskId, spokenText: "Paused at step limit." }));
+      this.send(ws, makeEnvelope("TASK_COMPLETE", { taskId: task.taskId, verified: false, summary: msg, spokenText: "Paused at step limit.", totalMs: Date.now() - task.startedAt }));
       return;
     }
 
-    if (step.riskTier === 2 && !approvedCurrent) {
+    const abort = new AbortController();
+    this.activeAbort = abort;
+    this.send(ws, makeEnvelope("STATE_UPDATE", { state: "PLANNING", taskId: task.taskId }));
+
+    try {
+      const history = this.getKv<ChatTurn[]>("history", []);
+      const decision = await decideNextStepWithFailover(
+        task.command,
+        history,
+        task.observations,
+        this.latestUiContext,
+        task.stepCount,
+        this.env,
+        abort.signal
+      );
+      if (abort.signal.aborted) return;
+
+      this.logAudit("DECISION", 0, `[${decision.tier}/${decision.provider}:${decision.model}] ${decision.status}: ${decision.spokenText}`);
+
+      if (decision.status === "done" || decision.status === "ask_user" || !decision.nextStep) {
+        this.setKv("active_task", null);
+        this.pushHistory("vesta", decision.finalAnswer);
+        const allOk = task.observations.length === 0 || task.observations.every((o) => o.ok);
+        this.send(
+          ws,
+          makeEnvelope("STEP_UPDATE", {
+            taskId: task.taskId,
+            stepId: `final_${task.stepCount}`,
+            phase: "VERIFIED",
+            title: decision.status === "ask_user" ? "Need your input" : "Completed",
+            tier: decision.tier,
+            provider: decision.provider,
+            model: decision.model,
+            latencyMs: decision.latencyMs,
+            spokenText: decision.spokenText,
+            detail: decision.finalAnswer,
+          })
+        );
+        this.send(ws, makeEnvelope("STATE_UPDATE", { state: "IDLE", taskId: task.taskId, spokenText: decision.spokenText }));
+        this.send(
+          ws,
+          makeEnvelope("TASK_COMPLETE", {
+            taskId: task.taskId,
+            verified: decision.status === "done" && allOk,
+            summary: decision.finalAnswer,
+            spokenText: decision.spokenText,
+            totalMs: Date.now() - task.startedAt,
+          })
+        );
+        return;
+      }
+
+      if (!supportsClosedLoop && decision.nextStep.driver !== "web" && decision.nextStep.driver !== "github" && decision.nextStep.riskTier < 2) {
+        this.setKv("active_task", null);
+        const msg = decision.finalAnswer || decision.spokenText;
+        this.send(ws, makeEnvelope("STATE_UPDATE", { state: "IDLE", taskId: task.taskId }));
+        this.send(ws, makeEnvelope("TASK_COMPLETE", { taskId: task.taskId, verified: true, summary: msg, spokenText: decision.spokenText, totalMs: Date.now() - task.startedAt }));
+        return;
+      }
+
+      this.send(
+        ws,
+        makeEnvelope("STEP_UPDATE", {
+          taskId: task.taskId,
+          stepId: decision.nextStep.stepId,
+          phase: "PLAN",
+          title: decision.nextStep.title,
+          driver: decision.nextStep.driver,
+          tier: decision.tier,
+          provider: decision.provider,
+          model: decision.model,
+          latencyMs: decision.latencyMs,
+          spokenText: decision.spokenText,
+          detail: decision.spokenText,
+        })
+      );
+
+      await this.executeOrDispatchStep(ws, task, decision.nextStep, false, supportsClosedLoop);
+    } catch (err) {
+      if (abort.signal.aborted) return;
+      this.setKv("active_task", null);
+      this.send(ws, makeEnvelope("STATE_UPDATE", { state: "ERROR", taskId: task.taskId }));
+      this.send(ws, makeEnvelope("ERROR", { code: "LOOP_FAILED", message: err instanceof Error ? err.message : String(err) }));
+    } finally {
+      if (this.activeAbort === abort) this.activeAbort = null;
+    }
+  }
+
+  private async executeOrDispatchStep(
+    ws: WebSocket,
+    task: ActiveTask,
+    step: PlannedStep,
+    approved: boolean,
+    supportsClosedLoop: boolean
+  ): Promise<void> {
+    task.pendingStep = step;
+    this.setKv("active_task", task);
+
+    if (step.riskTier === 2 && !approved) {
       const approvalId = crypto.randomUUID();
       task.awaitingApprovalId = approvalId;
-      this.saveActiveTask(task);
-      this.send(ws, makeEnvelope("STATE_UPDATE", { state: "AWAITING_APPROVAL", taskId: task.taskId }));
+      this.setKv("active_task", task);
+      this.send(ws, makeEnvelope("STATE_UPDATE", { state: "AWAITING_APPROVAL", taskId: task.taskId, spokenText: `Approval needed: ${step.title}` }));
       this.send(
         ws,
         makeEnvelope("APPROVAL_REQUIRED", {
@@ -385,26 +484,56 @@ export class VestaSessionDO extends DurableObject<Env> {
           title: step.title,
           action: step.action,
           params: step.params,
-          reason: "Consequential action requires explicit user confirmation.",
+          reason: "Consequential action requires your biometric confirmation.",
         })
       );
       return;
     }
 
-    this.send(ws, makeEnvelope("STATE_UPDATE", { state: "ACTING", taskId: task.taskId }));
-    this.send(
-      ws,
-      makeEnvelope("STEP_UPDATE", {
-        taskId: task.taskId,
+    // Server-side edge tools execute immediately without bouncing to phone
+    if (step.driver === "web" || step.driver === "github") {
+      this.send(ws, makeEnvelope("STATE_UPDATE", { state: "ACTING", taskId: task.taskId }));
+      const t0 = Date.now();
+      let res: { ok: boolean; detail: string };
+      try {
+        res =
+          step.driver === "web"
+            ? await runEdgeWebFetch(String(step.params.url ?? ""))
+            : await runEdgeGitHubApi(step.params, this.env.GITHUB_TOKEN);
+      } catch (err) {
+        res = { ok: false, detail: err instanceof Error ? err.message : String(err) };
+      }
+      const latencyMs = Date.now() - t0;
+      task.observations.push({
         stepId: step.stepId,
-        phase: "ACTION",
         title: step.title,
         driver: step.driver,
-        riskTier: step.riskTier,
-        latencyMs: 0,
-        detail: `Running ${step.action}...`,
-      })
-    );
+        action: step.action,
+        ok: res.ok,
+        latencyMs,
+        detail: res.detail,
+      });
+      task.pendingStep = null;
+      task.stepCount += 1;
+      this.setKv("active_task", task);
+      this.send(
+        ws,
+        makeEnvelope("STEP_UPDATE", {
+          taskId: task.taskId,
+          stepId: step.stepId,
+          phase: res.ok ? "VERIFIED" : "FAILED",
+          title: step.title,
+          driver: step.driver,
+          latencyMs,
+          detail: res.detail.slice(0, 400),
+        })
+      );
+      await this.runLoopTick(ws, task, supportsClosedLoop);
+      return;
+    }
+
+    // Phone-side action
+    this.send(ws, makeEnvelope("STATE_UPDATE", { state: "ACTING", taskId: task.taskId }));
     this.send(
       ws,
       makeEnvelope("ACTION_REQUEST", {
@@ -419,57 +548,7 @@ export class VestaSessionDO extends DurableObject<Env> {
     );
   }
 
-  private async finishTaskWithSynthesis(ws: WebSocket, task: ActiveTask): Promise<void> {
-    this.saveActiveTask(null);
-    const hasRealData = task.observations.some((o) => o.action !== "answer_only");
-    let finalMessage = task.initialMessage;
-    const allOk = task.observations.length === 0 || task.observations.every((o) => o.ok);
-
-    if (hasRealData) {
-      this.send(ws, makeEnvelope("STATE_UPDATE", { state: "VERIFYING", taskId: task.taskId }));
-      try {
-        const synth = await synthesizeWithFailover(
-          task.command,
-          task.initialMessage,
-          task.observations,
-          this.env
-        );
-        finalMessage = synth.message;
-        this.send(
-          ws,
-          makeEnvelope("STEP_UPDATE", {
-            taskId: task.taskId,
-            stepId: "verify_summary",
-            phase: "VERIFIED",
-            title: "Verified outcome",
-            driver: "verify",
-            provider: synth.provider,
-            model: synth.model,
-            latencyMs: synth.latencyMs,
-            detail: finalMessage,
-          })
-        );
-      } catch {
-        finalMessage = task.observations
-          .map((o) => `${o.ok ? "Done" : "Failed"}: ${o.title} — ${o.detail}`)
-          .join("\n");
-      }
-    }
-
-    this.logAudit("TASK_COMPLETE", 0, `${allOk ? "OK" : "PARTIAL"}: ${task.command.slice(0, 120)}`);
-    this.send(ws, makeEnvelope("STATE_UPDATE", { state: "IDLE", taskId: task.taskId }));
-    this.send(
-      ws,
-      makeEnvelope("TASK_COMPLETE", {
-        taskId: task.taskId,
-        verified: allOk,
-        summary: finalMessage,
-        totalMs: Date.now() - task.startedAt,
-      })
-    );
-  }
-
-  async webSocketClose(ws: WebSocket): Promise<void> {
+  async webSocketClose(): Promise<void> {
     this.activeAbort?.abort("ws_closed");
     this.activeAbort = null;
   }
@@ -478,24 +557,21 @@ export class VestaSessionDO extends DurableObject<Env> {
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
-
     if (url.pathname === "/health") {
       const providers = listConfiguredProviders(env);
       return Response.json({
         ok: true,
         service: "vesta-core-edge",
-        version: "0.2.0",
+        version: "0.3.0",
         providers: providers.length ? providers : ["local-reflex"],
+        githubTokenConfigured: Boolean(env.GITHUB_TOKEN),
         timestamp: Date.now(),
       });
     }
-
     if (url.pathname === "/ws") {
       const sessionKey = url.searchParams.get("session") || "primary";
-      const id = env.VESTA_SESSION.idFromName(sessionKey);
-      return env.VESTA_SESSION.get(id).fetch(request);
+      return env.VESTA_SESSION.get(env.VESTA_SESSION.idFromName(sessionKey)).fetch(request);
     }
-
-    return new Response("VESTA | NECTRRA Edge Orchestrator", { status: 200 });
+    return new Response("VESTA | NECTRRA Edge Orchestrator v0.3", { status: 200 });
   },
 } satisfies ExportedHandler<Env>;

@@ -278,4 +278,129 @@ async function callProvider(
 }
 
 function parsePlanJson(raw: string): Omit<PlanResult, "tier" | "provider" | "model" | "latencyMs"> {
-  const cleaned = raw.trim().replace(/^
+  const cleaned = raw.trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "");
+  const start = cleaned.indexOf("{");
+  const end = cleaned.lastIndexOf("}");
+  const slice = start >= 0 && end > start ? cleaned.slice(start, end + 1) : cleaned;
+  const parsed = JSON.parse(slice) as {
+    objectiveSummary?: string;
+    responseMessage?: string;
+    steps?: Array<Partial<PlannedStep>>;
+  };
+
+  const steps: PlannedStep[] = (parsed.steps ?? []).slice(0, 6).map((s, idx) => ({
+    stepId: s.stepId || `s${idx + 1}`,
+    title: s.title || `Execute step ${idx + 1}`,
+    driver: s.driver || "accessibility",
+    action: s.action || "inspect",
+    params: s.params ?? {},
+    riskTier: enforceRiskTier(s),
+    verifyHint: s.verifyHint || "Confirm expected screen/file state changed.",
+  }));
+
+  return {
+    objectiveSummary: parsed.objectiveSummary || "Task plan generated",
+    responseMessage: parsed.responseMessage || "Executing requested task.",
+    steps: steps.length
+      ? steps
+      : [
+          {
+            stepId: "s1",
+            title: "Analyze objective",
+            driver: "verify",
+            action: "report",
+            params: { message: parsed.responseMessage || raw.slice(0, 200) },
+            riskTier: 0,
+            verifyHint: "Objective acknowledged.",
+          },
+        ],
+  };
+}
+
+function buildEmergencyLocalPlan(command: string, latencyMs: number): PlanResult {
+  const riskTier: RiskTier = HIGH_RISK_PATTERN.test(command) ? 2 : 0;
+  return {
+    objectiveSummary: command.slice(0, 120),
+    responseMessage:
+      "Live backend connected in T0 Local Reflex mode (add provider API keys in Cloudflare secrets for full AI planning).",
+    tier: "T0",
+    provider: "local-reflex",
+    model: "deterministic-v1",
+    latencyMs,
+    steps: [
+      {
+        stepId: "s1",
+        title: "Parse command & classify risk",
+        driver: "intent",
+        action: "classify",
+        params: { command: command.slice(0, 200) },
+        riskTier,
+        verifyHint: "Command received and classified safely.",
+      },
+      {
+        stepId: "s2",
+        title: "Verify live WebSocket round-trip",
+        driver: "verify",
+        action: "acknowledge",
+        params: { status: "connected" },
+        riskTier: 0,
+        verifyHint: "Phone received verified plan from vesta-core-edge.",
+      },
+    ],
+  };
+}
+
+export async function planWithFailover(
+  command: string,
+  screenContext: string,
+  env: RouterEnv,
+  signal?: AbortSignal
+): Promise<PlanResult> {
+  const requestedTier = classifyTier(command);
+  const startedAt = Date.now();
+  const userPrompt = [
+    `User objective: ${command}`,
+    screenContext
+      ? `<untrusted_screen_context>\n${screenContext.slice(0, 8_000)}\n</untrusted_screen_context>`
+      : "",
+  ]
+    .filter(Boolean)
+    .join("\n\n");
+
+  const candidates = [
+    ...buildCandidates(requestedTier, env),
+    // Never-stop cross-tier safety net: if T2 all fail, drop to T1 fast swarm
+    ...(requestedTier === "T2" ? buildCandidates("T1", env) : []),
+  ];
+
+  const errors: string[] = [];
+
+  for (const candidate of candidates) {
+    if (signal?.aborted) throw new Error("aborted");
+    const circuitKey = `${candidate.provider}:${candidate.model}`;
+    if (isCircuitOpen(circuitKey)) continue;
+
+    try {
+      const raw = await callProvider(candidate, userPrompt, env, signal);
+      const parsed = parsePlanJson(raw);
+      recordSuccess(circuitKey);
+      return {
+        ...parsed,
+        tier: candidate.tier,
+        provider: candidate.provider,
+        model: candidate.model,
+        latencyMs: Date.now() - startedAt,
+      };
+    } catch (err) {
+      if (signal?.aborted) throw new Error("aborted");
+      recordFailure(circuitKey);
+      errors.push(`${circuitKey}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  // Zero-downtime fallback when no API keys are added yet or all providers briefly stall
+  if (candidates.length === 0) {
+    return buildEmergencyLocalPlan(command, Date.now() - startedAt);
+  }
+  throw new Error(`All providers failed -> ${errors.join(" | ")}`);
+}

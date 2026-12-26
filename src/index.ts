@@ -1,6 +1,12 @@
 import { DurableObject } from "cloudflare:workers";
 import { makeEnvelope, type PlannedStep, type VestaEnvelope } from "./protocol";
-import { listConfiguredProviders, planWithFailover, type RouterEnv } from "./router";
+import {
+  listConfiguredProviders,
+  planWithFailover,
+  synthesizeWithFailover,
+  type RouterEnv,
+  type StepObservation,
+} from "./router";
 
 export interface Env extends RouterEnv {
   VESTA_SESSION: DurableObjectNamespace<VestaSessionDO>;
@@ -10,13 +16,18 @@ export interface Env extends RouterEnv {
 interface SocketMeta {
   authenticated: boolean;
   deviceId: string;
+  supportsClosedLoop: boolean;
 }
 
-interface PendingTask {
+interface ActiveTask {
   taskId: string;
   command: string;
+  initialMessage: string;
   steps: PlannedStep[];
-  nextIndex: number;
+  currentIndex: number;
+  awaitingApprovalId: string | null;
+  observations: StepObservation[];
+  startedAt: number;
 }
 
 function timingSafeEqualStr(a: string, b: string): boolean {
@@ -34,7 +45,6 @@ function timingSafeEqualStr(a: string, b: string): boolean {
 export class VestaSessionDO extends DurableObject<Env> {
   private activeAbort: AbortController | null = null;
   private latestUiContext = "";
-  private pendingApproval = new Map<string, { task: PendingTask; step: PlannedStep }>();
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -46,7 +56,33 @@ export class VestaSessionDO extends DurableObject<Env> {
         risk_tier INTEGER NOT NULL,
         summary TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS kv (
+        k TEXT PRIMARY KEY,
+        v TEXT NOT NULL
+      );
     `);
+  }
+
+  private getActiveTask(): ActiveTask | null {
+    const rows = this.ctx.storage.sql.exec("SELECT v FROM kv WHERE k = 'active_task'").toArray();
+    const row = rows[0] as { v?: string } | undefined;
+    if (!row?.v) return null;
+    try {
+      return JSON.parse(row.v) as ActiveTask;
+    } catch {
+      return null;
+    }
+  }
+
+  private saveActiveTask(task: ActiveTask | null): void {
+    if (!task) {
+      this.ctx.storage.sql.exec("DELETE FROM kv WHERE k = 'active_task'");
+      return;
+    }
+    this.ctx.storage.sql.exec(
+      "INSERT OR REPLACE INTO kv (k, v) VALUES ('active_task', ?)",
+      JSON.stringify(task)
+    );
   }
 
   private logAudit(eventType: string, riskTier: number, summary: string): void {
@@ -64,7 +100,7 @@ export class VestaSessionDO extends DurableObject<Env> {
     try {
       ws.send(JSON.stringify(envMsg));
     } catch {
-      // Socket closed before send completed
+      // Socket closed
     }
   }
 
@@ -72,12 +108,15 @@ export class VestaSessionDO extends DurableObject<Env> {
     if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
       return new Response("Expected WebSocket Upgrade", { status: 426 });
     }
-
     const pair = new WebSocketPair();
     const [client, server] = Object.values(pair);
 
     this.ctx.acceptWebSocket(server);
-    server.serializeAttachment({ authenticated: false, deviceId: "" } satisfies SocketMeta);
+    server.serializeAttachment({
+      authenticated: false,
+      deviceId: "",
+      supportsClosedLoop: false,
+    } satisfies SocketMeta);
 
     return new Response(null, { status: 101, webSocket: client });
   }
@@ -96,11 +135,13 @@ export class VestaSessionDO extends DurableObject<Env> {
     const meta = (ws.deserializeAttachment() as SocketMeta | null) ?? {
       authenticated: false,
       deviceId: "",
+      supportsClosedLoop: false,
     };
 
     if (envelope.type === "AUTH") {
       const token = String(envelope.payload?.token ?? "");
       const deviceId = String(envelope.payload?.deviceId ?? "android-primary");
+      const supportsClosedLoop = Boolean(envelope.payload?.supportsClosedLoop);
       const expected = this.env.VESTA_PAIRING_TOKEN ?? "";
 
       if (!expected || !timingSafeEqualStr(token, expected)) {
@@ -110,14 +151,19 @@ export class VestaSessionDO extends DurableObject<Env> {
         return;
       }
 
-      ws.serializeAttachment({ authenticated: true, deviceId } satisfies SocketMeta);
+      ws.serializeAttachment({
+        authenticated: true,
+        deviceId,
+        supportsClosedLoop,
+      } satisfies SocketMeta);
+
       const providers = listConfiguredProviders(this.env);
-      this.logAudit("AUTH_OK", 0, `Paired device: ${deviceId}`);
+      this.logAudit("AUTH_OK", 0, `Paired device: ${deviceId} (closedLoop=${supportsClosedLoop})`);
       this.send(
         ws,
         makeEnvelope("READY", {
           server: "vesta-core-edge",
-          version: "0.1.0",
+          version: "0.2.0",
           activeTier: providers.length ? "T1" : "T0",
           providers: providers.length ? providers : ["local-reflex"],
         })
@@ -133,7 +179,7 @@ export class VestaSessionDO extends DurableObject<Env> {
     if (envelope.type === "KILL_SWITCH") {
       this.activeAbort?.abort("kill_switch");
       this.activeAbort = null;
-      this.pendingApproval.clear();
+      this.saveActiveTask(null);
       this.logAudit("KILL_SWITCH", 1, "User triggered emergency stop");
       this.send(ws, makeEnvelope("STATE_UPDATE", { state: "STOPPED", reason: "kill_switch" }));
       return;
@@ -142,6 +188,7 @@ export class VestaSessionDO extends DurableObject<Env> {
     if (envelope.type === "INTERRUPT") {
       this.activeAbort?.abort("interrupt");
       this.activeAbort = null;
+      this.saveActiveTask(null);
       this.logAudit("INTERRUPT", 0, String(envelope.payload?.note ?? "User interrupted task"));
       this.send(ws, makeEnvelope("STATE_UPDATE", { state: "LISTENING", reason: "user_interrupt" }));
       return;
@@ -155,43 +202,82 @@ export class VestaSessionDO extends DurableObject<Env> {
     if (envelope.type === "APPROVAL_DECISION") {
       const approvalId = String(envelope.payload?.approvalId ?? "");
       const approved = Boolean(envelope.payload?.approved);
-      const entry = this.pendingApproval.get(approvalId);
-      if (!entry) return;
-      this.pendingApproval.delete(approvalId);
+      const task = this.getActiveTask();
+      if (!task || task.awaitingApprovalId !== approvalId) return;
+
+      const step = task.steps[task.currentIndex];
+      task.awaitingApprovalId = null;
 
       if (!approved) {
-        this.logAudit("APPROVAL_DENIED", 2, entry.step.title);
+        this.saveActiveTask(null);
+        this.logAudit("APPROVAL_DENIED", 2, step?.title ?? "step");
         this.send(ws, makeEnvelope("STATE_UPDATE", { state: "IDLE", reason: "user_denied" }));
         this.send(
           ws,
           makeEnvelope("TASK_COMPLETE", {
-            taskId: entry.task.taskId,
+            taskId: task.taskId,
             verified: false,
-            summary: `Cancelled before Tier-2 step: ${entry.step.title}`,
+            summary: `Cancelled before Tier-2 step: ${step?.title ?? "action"}.`,
+            totalMs: Date.now() - task.startedAt,
           })
         );
         return;
       }
 
-      this.logAudit("APPROVAL_GRANTED", 2, entry.step.title);
-      this.dispatchStep(ws, entry.task, entry.task.nextIndex, true);
+      this.logAudit("APPROVAL_GRANTED", 2, step?.title ?? "step");
+      this.saveActiveTask(task);
+      this.dispatchCurrentStep(ws, task, true);
       return;
     }
 
     if (envelope.type === "ACTION_RESULT") {
+      const task = this.getActiveTask();
+      if (!task) return;
+
       const taskId = String(envelope.payload?.taskId ?? "");
       const stepId = String(envelope.payload?.stepId ?? "");
+      if (taskId && taskId !== task.taskId) return;
+
+      const step = task.steps[task.currentIndex];
+      if (!step || (stepId && step.stepId !== stepId)) return;
+
       const ok = Boolean(envelope.payload?.ok);
+      const latencyMs = Number(envelope.payload?.latencyMs ?? 0);
+      const detail = String(envelope.payload?.detail ?? "");
+
+      task.observations.push({
+        stepId: step.stepId,
+        title: step.title,
+        driver: step.driver,
+        action: step.action,
+        ok,
+        latencyMs,
+        detail: detail.slice(0, 6_000),
+      });
+
       this.send(
         ws,
         makeEnvelope("STEP_UPDATE", {
-          taskId,
-          stepId,
+          taskId: task.taskId,
+          stepId: step.stepId,
           phase: ok ? "VERIFIED" : "FAILED",
-          latencyMs: Number(envelope.payload?.latencyMs ?? 0),
-          detail: String(envelope.payload?.detail ?? ""),
+          title: step.title,
+          driver: step.driver,
+          riskTier: step.riskTier,
+          latencyMs,
+          detail: detail.slice(0, 500),
         })
       );
+
+      task.currentIndex += 1;
+      this.saveActiveTask(task);
+
+      if (task.currentIndex < task.steps.length) {
+        this.dispatchCurrentStep(ws, task, false);
+        return;
+      }
+
+      await this.finishTaskWithSynthesis(ws, task);
       return;
     }
 
@@ -207,6 +293,7 @@ export class VestaSessionDO extends DurableObject<Env> {
       this.activeAbort = abort;
 
       const taskId = crypto.randomUUID();
+      const startedAt = Date.now();
       this.send(ws, makeEnvelope("STATE_UPDATE", { state: "PLANNING", taskId }));
 
       try {
@@ -229,15 +316,39 @@ export class VestaSessionDO extends DurableObject<Env> {
           })
         );
 
-        const task: PendingTask = {
+        const hasRiskyStep = plan.steps.some((s) => s.riskTier === 2);
+        const task: ActiveTask = {
           taskId,
           command,
+          initialMessage: plan.responseMessage,
           steps: plan.steps,
-          nextIndex: 0,
+          currentIndex: 0,
+          awaitingApprovalId: null,
+          observations: [],
+          startedAt,
         };
-        this.dispatchStep(ws, task, 0, false);
+
+        // Backwards compatibility for v0.1 APK that does not yet report ACTION_RESULT
+        if (!meta.supportsClosedLoop && !hasRiskyStep) {
+          this.saveActiveTask(null);
+          this.send(ws, makeEnvelope("STATE_UPDATE", { state: "IDLE", taskId }));
+          this.send(
+            ws,
+            makeEnvelope("TASK_COMPLETE", {
+              taskId,
+              verified: true,
+              summary: plan.responseMessage,
+              totalMs: Date.now() - startedAt,
+            })
+          );
+          return;
+        }
+
+        this.saveActiveTask(task);
+        this.dispatchCurrentStep(ws, task, false);
       } catch (err) {
         if (abort.signal.aborted) return;
+        this.saveActiveTask(null);
         this.send(ws, makeEnvelope("STATE_UPDATE", { state: "ERROR", taskId }));
         this.send(
           ws,
@@ -252,64 +363,108 @@ export class VestaSessionDO extends DurableObject<Env> {
     }
   }
 
-  private dispatchStep(ws: WebSocket, task: PendingTask, startIdx: number, approvedCurrent: boolean): void {
-    for (let i = startIdx; i < task.steps.length; i++) {
-      const step = task.steps[i];
-      if (step.riskTier === 2 && !(approvedCurrent && i === startIdx)) {
-        const approvalId = crypto.randomUUID();
-        task.nextIndex = i;
-        this.pendingApproval.set(approvalId, { task, step });
-        this.send(ws, makeEnvelope("STATE_UPDATE", { state: "AWAITING_APPROVAL", taskId: task.taskId }));
-        this.send(
-          ws,
-          makeEnvelope("APPROVAL_REQUIRED", {
-            approvalId,
-            taskId: task.taskId,
-            stepId: step.stepId,
-            riskTier: 2,
-            title: step.title,
-            action: step.action,
-            params: step.params,
-            reason: "Consequential action requires explicit user confirmation.",
-          })
-        );
-        return;
-      }
-
-      this.send(ws, makeEnvelope("STATE_UPDATE", { state: "ACTING", taskId: task.taskId }));
-      this.send(
-        ws,
-        makeEnvelope("ACTION_REQUEST", {
-          taskId: task.taskId,
-          stepId: step.stepId,
-          driver: step.driver,
-          action: step.action,
-          params: step.params,
-          riskTier: step.riskTier,
-          verifyHint: step.verifyHint,
-        })
-      );
-      this.send(
-        ws,
-        makeEnvelope("STEP_UPDATE", {
-          taskId: task.taskId,
-          stepId: step.stepId,
-          phase: "ACTION",
-          title: step.title,
-          driver: step.driver,
-          riskTier: step.riskTier,
-          latencyMs: 0,
-        })
-      );
+  private dispatchCurrentStep(ws: WebSocket, task: ActiveTask, approvedCurrent: boolean): void {
+    const step = task.steps[task.currentIndex];
+    if (!step) {
+      void this.finishTaskWithSynthesis(ws, task);
+      return;
     }
 
+    if (step.riskTier === 2 && !approvedCurrent) {
+      const approvalId = crypto.randomUUID();
+      task.awaitingApprovalId = approvalId;
+      this.saveActiveTask(task);
+      this.send(ws, makeEnvelope("STATE_UPDATE", { state: "AWAITING_APPROVAL", taskId: task.taskId }));
+      this.send(
+        ws,
+        makeEnvelope("APPROVAL_REQUIRED", {
+          approvalId,
+          taskId: task.taskId,
+          stepId: step.stepId,
+          riskTier: 2,
+          title: step.title,
+          action: step.action,
+          params: step.params,
+          reason: "Consequential action requires explicit user confirmation.",
+        })
+      );
+      return;
+    }
+
+    this.send(ws, makeEnvelope("STATE_UPDATE", { state: "ACTING", taskId: task.taskId }));
+    this.send(
+      ws,
+      makeEnvelope("STEP_UPDATE", {
+        taskId: task.taskId,
+        stepId: step.stepId,
+        phase: "ACTION",
+        title: step.title,
+        driver: step.driver,
+        riskTier: step.riskTier,
+        latencyMs: 0,
+        detail: `Running ${step.action}...`,
+      })
+    );
+    this.send(
+      ws,
+      makeEnvelope("ACTION_REQUEST", {
+        taskId: task.taskId,
+        stepId: step.stepId,
+        driver: step.driver,
+        action: step.action,
+        params: step.params,
+        riskTier: step.riskTier,
+        verifyHint: step.verifyHint,
+      })
+    );
+  }
+
+  private async finishTaskWithSynthesis(ws: WebSocket, task: ActiveTask): Promise<void> {
+    this.saveActiveTask(null);
+    const hasRealData = task.observations.some((o) => o.action !== "answer_only");
+    let finalMessage = task.initialMessage;
+    const allOk = task.observations.length === 0 || task.observations.every((o) => o.ok);
+
+    if (hasRealData) {
+      this.send(ws, makeEnvelope("STATE_UPDATE", { state: "VERIFYING", taskId: task.taskId }));
+      try {
+        const synth = await synthesizeWithFailover(
+          task.command,
+          task.initialMessage,
+          task.observations,
+          this.env
+        );
+        finalMessage = synth.message;
+        this.send(
+          ws,
+          makeEnvelope("STEP_UPDATE", {
+            taskId: task.taskId,
+            stepId: "verify_summary",
+            phase: "VERIFIED",
+            title: "Verified outcome",
+            driver: "verify",
+            provider: synth.provider,
+            model: synth.model,
+            latencyMs: synth.latencyMs,
+            detail: finalMessage,
+          })
+        );
+      } catch {
+        finalMessage = task.observations
+          .map((o) => `${o.ok ? "Done" : "Failed"}: ${o.title} — ${o.detail}`)
+          .join("\n");
+      }
+    }
+
+    this.logAudit("TASK_COMPLETE", 0, `${allOk ? "OK" : "PARTIAL"}: ${task.command.slice(0, 120)}`);
     this.send(ws, makeEnvelope("STATE_UPDATE", { state: "IDLE", taskId: task.taskId }));
     this.send(
       ws,
       makeEnvelope("TASK_COMPLETE", {
         taskId: task.taskId,
-        verified: true,
-        summary: `Dispatched ${task.steps.length} step(s) for: ${task.command.slice(0, 80)}`,
+        verified: allOk,
+        summary: finalMessage,
+        totalMs: Date.now() - task.startedAt,
       })
     );
   }
@@ -329,6 +484,7 @@ export default {
       return Response.json({
         ok: true,
         service: "vesta-core-edge",
+        version: "0.2.0",
         providers: providers.length ? providers : ["local-reflex"],
         timestamp: Date.now(),
       });

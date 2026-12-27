@@ -29,7 +29,7 @@ interface ActiveTask {
   startedAt: number;
 }
 
-const MAX_STEPS = 12;
+const MAX_STEPS = 16;
 
 function timingSafeEqualStr(a: string, b: string): boolean {
   const enc = new TextEncoder();
@@ -56,13 +56,76 @@ function isSafePublicUrl(rawUrl: string): boolean {
   }
 }
 
+async function runEdgeWebSearch(query: string, tavilyKey?: string): Promise<{ ok: boolean; detail: string }> {
+  const q = query.trim();
+  if (!q) return { ok: false, detail: "Empty search query." };
+
+  if (tavilyKey) {
+    try {
+      const res = await fetch("https://api.tavily.com/search", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ api_key: tavilyKey, query: q, max_results: 5 }),
+      });
+      if (res.ok) {
+        const data = (await res.json()) as {
+          results?: Array<{ title?: string; url?: string; content?: string }>;
+        };
+        const out = (data.results ?? [])
+          .map((r, i) => `${i + 1}. ${r.title} (${r.url})\n${(r.content ?? "").slice(0, 260)}`)
+          .join("\n\n");
+        if (out) return { ok: true, detail: out.slice(0, 4_500) };
+      }
+    } catch {
+      // Fall through to zero-key search
+    }
+  }
+
+  try {
+    const res = await fetch(`https://html.duckduckgo.com/html/?q=${encodeURIComponent(q)}`, {
+      headers: { "User-Agent": "Mozilla/5.0 (Linux; Android 15) VESTA-NECTRRA/0.4" },
+    });
+    if (res.ok) {
+      const html = await res.text();
+      const matches = [...html.matchAll(/class="result__a"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi)].slice(0, 5);
+      if (matches.length > 0) {
+        const out = matches
+          .map((m, i) => `${i + 1}. ${m[2].replace(/<[^>]+>/g, "").trim()} -> ${m[1].replace(/&amp;/g, "&")}`)
+          .join("\n");
+        return { ok: true, detail: out.slice(0, 4_000) };
+      }
+    }
+  } catch {
+    // Fall through to Wikipedia OpenSearch
+  }
+
+  try {
+    const res = await fetch(
+      `https://en.wikipedia.org/w/api.php?action=opensearch&search=${encodeURIComponent(q)}&limit=5&namespace=0&format=json`,
+      { headers: { "User-Agent": "VESTA-NECTRRA/0.4" } }
+    );
+    if (res.ok) {
+      const data = (await res.json()) as [string, string[], string[], string[]];
+      const lines = (data[1] ?? []).map((title, i) => `${i + 1}. ${title} — ${data[2]?.[i] ?? ""} (${data[3]?.[i] ?? ""})`);
+      if (lines.length > 0) return { ok: true, detail: lines.join("\n").slice(0, 4_000) };
+    }
+  } catch {
+    // Final honest message below
+  }
+
+  return {
+    ok: false,
+    detail: "Live search was blocked from edge IP. Add optional free TAVILY_API_KEY secret in Cloudflare or open the search in Chrome.",
+  };
+}
+
 async function runEdgeWebFetch(urlStr: string): Promise<{ ok: boolean; detail: string }> {
   if (!isSafePublicUrl(urlStr)) {
     return { ok: false, detail: "Blocked non-public or invalid URL." };
   }
   const res = await fetch(urlStr, {
     redirect: "manual",
-    headers: { "User-Agent": "VESTA-NECTRRA/0.3 (+personal-agent)" },
+    headers: { "User-Agent": "VESTA-NECTRRA/0.4 (+personal-agent)" },
   });
   if (res.status >= 300 && res.status < 400) {
     const loc = res.headers.get("location");
@@ -71,9 +134,14 @@ async function runEdgeWebFetch(urlStr: string): Promise<{ ok: boolean; detail: s
     if (!isSafePublicUrl(nextUrl)) return { ok: false, detail: "Blocked redirect to non-public URL." };
     const r2 = await fetch(nextUrl, {
       redirect: "manual",
-      headers: { "User-Agent": "VESTA-NECTRRA/0.3 (+personal-agent)" },
+      headers: { "User-Agent": "VESTA-NECTRRA/0.4 (+personal-agent)" },
     });
-    const text = (await r2.text()).replace(/<script[\s\S]*?<\/script>/gi, " ").replace(/<style[\s\S]*?<\/style>/gi, " ").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+    const text = (await r2.text())
+      .replace(/<script[\s\S]*?<\/script>/gi, " ")
+      .replace(/<style[\s\S]*?<\/style>/gi, " ")
+      .replace(/<[^>]+>/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
     return { ok: r2.ok, detail: `HTTP ${r2.status} (${nextUrl}): ${text.slice(0, 5_000)}` };
   }
   const raw = await res.text();
@@ -96,12 +164,11 @@ async function runEdgeGitHubApi(
     return { ok: false, detail: "Only /user, /repos/*, and /search/* GitHub paths are allowed." };
   }
   if (method !== "GET" && !token) {
-    return { ok: false, detail: "Add GITHUB_TOKEN secret in Cloudflare to perform write actions on GitHub." };
+    return { ok: false, detail: "Add GITHUB_TOKEN secret in Cloudflare for write actions on GitHub." };
   }
-
   const headers: Record<string, string> = {
     Accept: "application/vnd.github+json",
-    "User-Agent": "VESTA-NECTRRA/0.3",
+    "User-Agent": "VESTA-NECTRRA/0.4",
     "X-GitHub-Api-Version": "2022-11-28",
   };
   if (token) headers.Authorization = `Bearer ${token}`;
@@ -119,6 +186,8 @@ async function runEdgeGitHubApi(
 export class VestaSessionDO extends DurableObject<Env> {
   private activeAbort: AbortController | null = null;
   private latestUiContext = "";
+  // Held transiently in memory ONLY — never written to SQLite audit_log or observations
+  private pendingScreenImage: string | null = null;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -232,7 +301,7 @@ export class VestaSessionDO extends DurableObject<Env> {
         ws,
         makeEnvelope("READY", {
           server: "vesta-core-edge",
-          version: "0.3.0",
+          version: "0.4.0",
           activeTier: providers.length ? "T1" : "T0",
           providers: providers.length ? providers : ["local-reflex"],
         })
@@ -248,6 +317,7 @@ export class VestaSessionDO extends DurableObject<Env> {
     if (envelope.type === "KILL_SWITCH") {
       this.activeAbort?.abort("kill_switch");
       this.activeAbort = null;
+      this.pendingScreenImage = null;
       this.setKv("active_task", null);
       this.logAudit("KILL_SWITCH", 1, "Emergency stop triggered");
       this.send(ws, makeEnvelope("STATE_UPDATE", { state: "STOPPED", reason: "kill_switch", spokenText: "Stopped." }));
@@ -257,6 +327,7 @@ export class VestaSessionDO extends DurableObject<Env> {
     if (envelope.type === "INTERRUPT") {
       this.activeAbort?.abort("interrupt");
       this.activeAbort = null;
+      this.pendingScreenImage = null;
       this.setKv("active_task", null);
       this.logAudit("INTERRUPT", 0, String(envelope.payload?.note ?? "User interrupted"));
       this.send(ws, makeEnvelope("STATE_UPDATE", { state: "LISTENING", reason: "user_interrupt", spokenText: "Listening." }));
@@ -278,12 +349,22 @@ export class VestaSessionDO extends DurableObject<Env> {
       task.awaitingApprovalId = null;
 
       if (!approved) {
+        this.pendingScreenImage = null;
         this.setKv("active_task", null);
         this.logAudit("APPROVAL_DENIED", 2, step.title);
         const msg = `Cancelled before Tier-2 action: ${step.title}.`;
         this.pushHistory("vesta", msg);
         this.send(ws, makeEnvelope("STATE_UPDATE", { state: "IDLE", spokenText: "Cancelled." }));
-        this.send(ws, makeEnvelope("TASK_COMPLETE", { taskId: task.taskId, verified: false, summary: msg, spokenText: "Cancelled.", totalMs: Date.now() - task.startedAt }));
+        this.send(
+          ws,
+          makeEnvelope("TASK_COMPLETE", {
+            taskId: task.taskId,
+            verified: false,
+            summary: msg,
+            spokenText: "Cancelled.",
+            totalMs: Date.now() - task.startedAt,
+          })
+        );
         return;
       }
 
@@ -305,9 +386,15 @@ export class VestaSessionDO extends DurableObject<Env> {
       const ok = Boolean(envelope.payload?.ok);
       const latencyMs = Number(envelope.payload?.latencyMs ?? 0);
       const detail = String(envelope.payload?.detail ?? "");
+      const img = typeof envelope.payload?.imageBase64 === "string" ? envelope.payload.imageBase64 : "";
 
       if (step.action === "read_screen" && ok) {
         this.latestUiContext = detail.slice(0, 5_000);
+      }
+      if (step.action === "look_screen" && ok && img && img.length <= 450_000) {
+        this.pendingScreenImage = img;
+      } else {
+        this.pendingScreenImage = null;
       }
 
       task.observations.push({
@@ -317,7 +404,7 @@ export class VestaSessionDO extends DurableObject<Env> {
         action: step.action,
         ok,
         latencyMs,
-        detail: detail.slice(0, 6_000),
+        detail: detail.slice(0, 5_000),
       });
       task.pendingStep = null;
       task.stepCount += 1;
@@ -333,7 +420,7 @@ export class VestaSessionDO extends DurableObject<Env> {
           driver: step.driver,
           riskTier: step.riskTier,
           latencyMs,
-          detail: detail.slice(0, 400),
+          detail: detail.slice(0, 360),
         })
       );
 
@@ -346,6 +433,7 @@ export class VestaSessionDO extends DurableObject<Env> {
       if (!command) return;
 
       this.activeAbort?.abort("replaced");
+      this.pendingScreenImage = null;
       const task: ActiveTask = {
         taskId: crypto.randomUUID(),
         command,
@@ -363,17 +451,31 @@ export class VestaSessionDO extends DurableObject<Env> {
 
   private async runLoopTick(ws: WebSocket, task: ActiveTask, supportsClosedLoop: boolean): Promise<void> {
     if (task.stepCount >= MAX_STEPS) {
+      this.pendingScreenImage = null;
       this.setKv("active_task", null);
-      const msg = "Reached the 12-step safety limit. Tell me if you want me to continue from here.";
+      const msg = "Reached the 16-step safety limit. Tell me if you want me to continue from here.";
       this.pushHistory("vesta", msg);
       this.send(ws, makeEnvelope("STATE_UPDATE", { state: "IDLE", taskId: task.taskId, spokenText: "Paused at step limit." }));
-      this.send(ws, makeEnvelope("TASK_COMPLETE", { taskId: task.taskId, verified: false, summary: msg, spokenText: "Paused at step limit.", totalMs: Date.now() - task.startedAt }));
+      this.send(
+        ws,
+        makeEnvelope("TASK_COMPLETE", {
+          taskId: task.taskId,
+          verified: false,
+          summary: msg,
+          spokenText: "Paused at step limit.",
+          totalMs: Date.now() - task.startedAt,
+        })
+      );
       return;
     }
 
     const abort = new AbortController();
     this.activeAbort = abort;
     this.send(ws, makeEnvelope("STATE_UPDATE", { state: "PLANNING", taskId: task.taskId }));
+
+    const imageForTurn = this.pendingScreenImage;
+    // Clear immediately so screenshots are sent strictly for a single turn
+    this.pendingScreenImage = null;
 
     try {
       const history = this.getKv<ChatTurn[]>("history", []);
@@ -384,6 +486,7 @@ export class VestaSessionDO extends DurableObject<Env> {
         this.latestUiContext,
         task.stepCount,
         this.env,
+        imageForTurn,
         abort.signal
       );
       if (abort.signal.aborted) return;
@@ -490,16 +593,19 @@ export class VestaSessionDO extends DurableObject<Env> {
       return;
     }
 
-    // Server-side edge tools execute immediately without bouncing to phone
     if (step.driver === "web" || step.driver === "github") {
       this.send(ws, makeEnvelope("STATE_UPDATE", { state: "ACTING", taskId: task.taskId }));
       const t0 = Date.now();
       let res: { ok: boolean; detail: string };
       try {
-        res =
-          step.driver === "web"
-            ? await runEdgeWebFetch(String(step.params.url ?? ""))
-            : await runEdgeGitHubApi(step.params, this.env.GITHUB_TOKEN);
+        if (step.driver === "web") {
+          res =
+            step.action === "web_search"
+              ? await runEdgeWebSearch(String(step.params.query ?? ""), this.env.TAVILY_API_KEY)
+              : await runEdgeWebFetch(String(step.params.url ?? ""));
+        } else {
+          res = await runEdgeGitHubApi(step.params, this.env.GITHUB_TOKEN);
+        }
       } catch (err) {
         res = { ok: false, detail: err instanceof Error ? err.message : String(err) };
       }
@@ -525,14 +631,13 @@ export class VestaSessionDO extends DurableObject<Env> {
           title: step.title,
           driver: step.driver,
           latencyMs,
-          detail: res.detail.slice(0, 400),
+          detail: res.detail.slice(0, 360),
         })
       );
       await this.runLoopTick(ws, task, supportsClosedLoop);
       return;
     }
 
-    // Phone-side action
     this.send(ws, makeEnvelope("STATE_UPDATE", { state: "ACTING", taskId: task.taskId }));
     this.send(
       ws,
@@ -551,6 +656,7 @@ export class VestaSessionDO extends DurableObject<Env> {
   async webSocketClose(): Promise<void> {
     this.activeAbort?.abort("ws_closed");
     this.activeAbort = null;
+    this.pendingScreenImage = null;
   }
 }
 
@@ -562,9 +668,10 @@ export default {
       return Response.json({
         ok: true,
         service: "vesta-core-edge",
-        version: "0.3.0",
+        version: "0.4.0",
         providers: providers.length ? providers : ["local-reflex"],
         githubTokenConfigured: Boolean(env.GITHUB_TOKEN),
+        tavilyConfigured: Boolean(env.TAVILY_API_KEY),
         timestamp: Date.now(),
       });
     }
@@ -572,6 +679,6 @@ export default {
       const sessionKey = url.searchParams.get("session") || "primary";
       return env.VESTA_SESSION.get(env.VESTA_SESSION.idFromName(sessionKey)).fetch(request);
     }
-    return new Response("VESTA | NECTRRA Edge Orchestrator v0.3", { status: 200 });
+    return new Response("VESTA | NECTRRA Edge Orchestrator v0.4", { status: 200 });
   },
 } satisfies ExportedHandler<Env>;

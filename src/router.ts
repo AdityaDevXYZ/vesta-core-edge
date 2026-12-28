@@ -788,7 +788,7 @@ export async function chatWithFailover(
     .filter(Boolean)
     .join("\n\n");
 
-  const res = await runPool(buildQualityPool(env), CHAT_PROMPT, prompt, false, 800, env, null, signal);
+  const res = await runPool(buildQualityPool(env), CHAT_PROMPT, prompt, false, 1200, env, null, signal);
   if (!res) {
     return {
       reply: "Add a free Groq or Gemini key in Cloudflare Secrets to chat with VESTA.",

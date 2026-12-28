@@ -7,6 +7,7 @@ export type OutgoingType =
   | "TASK_COMPLETE"
   | "CHAT_REPLY"
   | "QUEUE_UPDATE"
+  | "PONG"
   | "ERROR";
 
 export type IncomingType =
@@ -16,6 +17,8 @@ export type IncomingType =
   | "UI_TREE_DIFF"
   | "ACTION_RESULT"
   | "APPROVAL_DECISION"
+  | "USER_TAKEOVER"
+  | "PING"
   | "KILL_SWITCH";
 
 export type AgentState =

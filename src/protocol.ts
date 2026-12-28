@@ -5,6 +5,8 @@ export type OutgoingType =
   | "ACTION_REQUEST"
   | "APPROVAL_REQUIRED"
   | "TASK_COMPLETE"
+  | "CHAT_REPLY"
+  | "QUEUE_UPDATE"
   | "ERROR";
 
 export type IncomingType =
@@ -39,21 +41,21 @@ export interface VestaEnvelope<T = Record<string, unknown>> {
 export interface PlannedStep {
   stepId: string;
   title: string;
-  driver: "intent" | "accessibility" | "shizuku" | "web" | "github" | "storage" | "vision" | "verify";
+  driver:
+    | "intent"
+    | "system"
+    | "accessibility"
+    | "notifications"
+    | "storage"
+    | "web"
+    | "github"
+    | "shizuku"
+    | "vision"
+    | "verify";
   action: string;
   params: Record<string, unknown>;
   riskTier: RiskTier;
   verifyHint: string;
-}
-
-export interface PlanResult {
-  objectiveSummary: string;
-  steps: PlannedStep[];
-  responseMessage: string;
-  tier: Tier;
-  provider: string;
-  model: string;
-  latencyMs: number;
 }
 
 export function makeEnvelope<T extends Record<string, unknown>>(

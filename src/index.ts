@@ -500,7 +500,25 @@ export class VestaSessionDO extends DurableObject<Env> {
     if (envelope.type === "USER_COMMAND") {
       const command = String(envelope.payload?.command ?? "").trim();
       if (!command) return;
-      await this.handleUserInput(ws, command, meta.supportsClosedLoop);
+      try {
+        await this.handleUserInput(ws, command, meta.supportsClosedLoop);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (!/aborted|newer_input|interrupt|kill_switch/i.test(msg)) {
+          this.logAudit("CHAT_ERROR", 1, msg);
+          this.send(
+            ws,
+            makeEnvelope("CHAT_REPLY", {
+              text: `Hit a quick hiccup (${msg.slice(0, 120)}). Try again — connection is still live.`,
+              spokenText: "Sorry, please repeat that.",
+              mode: "CHAT_ONLY",
+              provider: "error-guard",
+              latencyMs: 0,
+            })
+          );
+          this.send(ws, makeEnvelope("STATE_UPDATE", { state: "IDLE" }));
+        }
+      }
     }
   }
 

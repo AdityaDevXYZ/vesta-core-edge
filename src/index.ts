@@ -113,7 +113,7 @@ async function runEdgeWebSearch(query: string, tavilyKey?: string): Promise<{ ok
 
   try {
     const res = await fetch(`https://html.duckduckgo.com/html/?q=${encodeURIComponent(q)}`, {
-      headers: { "User-Agent": "Mozilla/5.0 (Linux; Android 15) VESTA-NECTRRA/0.6" },
+      headers: { "User-Agent": "Mozilla/5.0 (Linux; Android 15) VESTA-NECTRRA/0.7" },
     });
     if (res.ok) {
       const html = await res.text();
@@ -135,7 +135,7 @@ async function runEdgeWebSearch(query: string, tavilyKey?: string): Promise<{ ok
   try {
     const res = await fetch(
       `https://en.wikipedia.org/w/api.php?action=opensearch&search=${encodeURIComponent(q)}&limit=5&namespace=0&format=json`,
-      { headers: { "User-Agent": "VESTA-NECTRRA/0.6" } }
+      { headers: { "User-Agent": "VESTA-NECTRRA/0.7" } }
     );
     if (res.ok) {
       const data = (await res.json()) as [string, string[], string[], string[]];
@@ -153,7 +153,7 @@ async function runEdgeWebFetch(urlStr: string): Promise<{ ok: boolean; detail: s
   if (!isSafePublicUrl(urlStr)) return { ok: false, detail: "Blocked non-public or invalid URL." };
   const res = await fetch(urlStr, {
     redirect: "manual",
-    headers: { "User-Agent": "VESTA-NECTRRA/0.6 (+personal-agent)" },
+    headers: { "User-Agent": "VESTA-NECTRRA/0.7 (+personal-agent)" },
   });
   const target =
     res.status >= 300 && res.status < 400 && res.headers.get("location")
@@ -161,7 +161,7 @@ async function runEdgeWebFetch(urlStr: string): Promise<{ ok: boolean; detail: s
       : null;
   const finalRes =
     target && isSafePublicUrl(target)
-      ? await fetch(target, { redirect: "manual", headers: { "User-Agent": "VESTA-NECTRRA/0.6 (+personal-agent)" } })
+      ? await fetch(target, { redirect: "manual", headers: { "User-Agent": "VESTA-NECTRRA/0.7 (+personal-agent)" } })
       : res;
   const clean = (await finalRes.text())
     .replace(/<script[\s\S]*?<\/script>/gi, " ")
@@ -183,7 +183,7 @@ async function runEdgeGitHubApi(params: Record<string, unknown>, token?: string)
   }
   const headers: Record<string, string> = {
     Accept: "application/vnd.github+json",
-    "User-Agent": "VESTA-NECTRRA/0.6",
+    "User-Agent": "VESTA-NECTRRA/0.7",
     "X-GitHub-Api-Version": "2022-11-28",
   };
   if (token) headers.Authorization = `Bearer ${token}`;
@@ -322,6 +322,7 @@ export class VestaSessionDO extends DurableObject<Env> {
         makeEnvelope("CHAT_REPLY", {
           text: `Your previous task "${fg.title}" was idle, so I paused it safely. Say "resume" if you'd like to continue it.`,
           spokenText: "Paused your idle previous task.",
+          spokenSummary: "Paused your idle previous task.",
           mode: "STALE_PAUSED",
         })
       );
@@ -348,6 +349,7 @@ export class VestaSessionDO extends DurableObject<Env> {
       makeEnvelope("CHAT_REPLY", {
         text: userMessage,
         spokenText: spoken,
+        spokenSummary: spoken,
         mode: "USER_TAKEOVER",
       })
     );
@@ -458,7 +460,7 @@ export class VestaSessionDO extends DurableObject<Env> {
           ws,
           makeEnvelope("READY", {
             server: "vesta-core-edge",
-            version: "0.6.0",
+            version: "0.7.0",
             activeTier: providers.length ? "T1" : "T0",
             providers: providers.length ? providers : ["local-reflex"],
             memoryCount: this.getMemories().length,
@@ -593,8 +595,12 @@ export class VestaSessionDO extends DurableObject<Env> {
       if (envelope.type === "USER_COMMAND") {
         const command = String(envelope.payload?.command ?? "").trim();
         if (!command) return;
+        const rawCandidates = envelope.payload?.candidates;
+        const speechCandidates = Array.isArray(rawCandidates)
+          ? rawCandidates.map((c) => String(c ?? "").trim()).filter(Boolean).slice(0, 3)
+          : [];
         this.expireStaleTaskIfNeeded(ws, false);
-        await this.handleUserInput(ws, command, meta.supportsClosedLoop);
+        await this.handleUserInput(ws, command, meta.supportsClosedLoop, speechCandidates);
       }
     } catch (err) {
       if (isAbortLike(err)) return;
@@ -605,6 +611,7 @@ export class VestaSessionDO extends DurableObject<Env> {
         makeEnvelope("CHAT_REPLY", {
           text: `Hit a temporary error (${msg.slice(0, 140)}). Your connection is still live — please try again.`,
           spokenText: "Sorry, hit a quick snag. Please try again.",
+          spokenSummary: "Sorry, hit a quick snag.",
           mode: "ERROR_RECOVERED",
           provider: "error-guard",
           latencyMs: 0,
@@ -631,7 +638,12 @@ export class VestaSessionDO extends DurableObject<Env> {
     this.send(ws, makeEnvelope("STATE_UPDATE", { state: "STOPPED", reason: "kill_switch", spokenText: "Stopped." }));
   }
 
-  private async handleUserInput(ws: WebSocket, input: string, supportsClosedLoop: boolean): Promise<void> {
+  private async handleUserInput(
+    ws: WebSocket,
+    input: string,
+    supportsClosedLoop: boolean,
+    speechCandidates: string[] = []
+  ): Promise<void> {
     this.arbiterAbort?.abort("newer_input");
     const arbiterAbort = new AbortController();
     this.arbiterAbort = arbiterAbort;
@@ -641,14 +653,23 @@ export class VestaSessionDO extends DurableObject<Env> {
     const memories = this.getMemories();
     const playbooks = this.getPlaybooks();
 
-    const decision = await arbitrateInputWithFailover(input, summary, history, memories, playbooks, this.env, arbiterAbort.signal);
+    const decision = await arbitrateInputWithFailover(
+      input,
+      summary,
+      history,
+      memories,
+      playbooks,
+      this.env,
+      arbiterAbort.signal,
+      speechCandidates
+    );
     if (arbiterAbort.signal.aborted) return;
 
     this.logAudit("ARBITER", 0, `[${decision.mode}/${decision.provider}] ${input.slice(0, 90)}`);
 
     if (decision.mode === "CANCEL_ALL") {
       this.cancelAll(ws, "User requested cancel all.");
-      this.send(ws, makeEnvelope("CHAT_REPLY", { text: "Stopped all active and queued tasks.", spokenText: "Stopped.", mode: "CANCEL_ALL", latencyMs: decision.latencyMs, provider: decision.provider }));
+      this.send(ws, makeEnvelope("CHAT_REPLY", { text: "Stopped all active and queued tasks.", spokenText: "Stopped.", spokenSummary: "Stopped.", mode: "CANCEL_ALL", latencyMs: decision.latencyMs, provider: decision.provider }));
       return;
     }
 
@@ -656,16 +677,25 @@ export class VestaSessionDO extends DurableObject<Env> {
       if (decision.memoryItem) this.saveMemory(decision.memoryItem);
       if (decision.playbookItem) this.savePlaybook(decision.playbookItem);
       const reply = decision.reply || "Got it — I've saved that so I remember it next time.";
+      const spoken = decision.spokenText || "Saved to memory.";
       this.pushHistory("user", "chat", input);
       this.pushHistory("vesta", "chat", reply);
-      this.send(ws, makeEnvelope("CHAT_REPLY", { text: reply, spokenText: decision.spokenText || "Saved to memory.", mode: "REMEMBER_OR_CORRECT", latencyMs: decision.latencyMs, provider: decision.provider }));
+      this.send(ws, makeEnvelope("CHAT_REPLY", { text: reply, spokenText: spoken, spokenSummary: spoken, mode: "REMEMBER_OR_CORRECT", latencyMs: decision.latencyMs, provider: decision.provider }));
       return;
     }
 
     if (decision.mode === "CHAT_ONLY" || decision.mode === "CHAT_PARALLEL") {
       this.pushHistory("user", "chat", input);
       try {
-        const chatRes = await chatWithFailover(input, summary, history, memories, this.env, arbiterAbort.signal);
+        const chatRes = await chatWithFailover(
+          input,
+          summary,
+          history,
+          memories,
+          this.env,
+          arbiterAbort.signal,
+          speechCandidates
+        );
         if (arbiterAbort.signal.aborted) return;
         this.pushHistory("vesta", "chat", chatRes.reply);
         this.send(
@@ -673,6 +703,7 @@ export class VestaSessionDO extends DurableObject<Env> {
           makeEnvelope("CHAT_REPLY", {
             text: chatRes.reply,
             spokenText: chatRes.spokenText,
+            spokenSummary: chatRes.spokenSummary,
             mode: decision.mode,
             runningParallelWithTask: decision.mode === "CHAT_PARALLEL",
             provider: chatRes.provider,
@@ -689,6 +720,7 @@ export class VestaSessionDO extends DurableObject<Env> {
           makeEnvelope("CHAT_REPLY", {
             text: `All AI pools are momentarily busy (${msg.slice(0, 100)}). Please ask again in a few seconds.`,
             spokenText: "AI pools are busy — try again in a second.",
+            spokenSummary: "AI pools are busy.",
             mode: decision.mode,
             provider: "error-guard",
             latencyMs: 0,
@@ -706,11 +738,14 @@ export class VestaSessionDO extends DurableObject<Env> {
         startedAt: Date.now(),
       };
       this.pushHistory("user", "task", input);
+      const reply = decision.reply || `Running "${pTask.title}" in parallel while your screen task continues.`;
+      const spoken = decision.spokenText || "Running that in parallel.";
       this.send(
         ws,
         makeEnvelope("CHAT_REPLY", {
-          text: decision.reply || `Running "${pTask.title}" in parallel while your screen task continues.`,
-          spokenText: decision.spokenText || "Running that in parallel.",
+          text: reply,
+          spokenText: spoken,
+          spokenSummary: spoken,
           mode: "RUN_PARALLEL",
           provider: decision.provider,
           latencyMs: decision.latencyMs,
@@ -734,9 +769,10 @@ export class VestaSessionDO extends DurableObject<Env> {
       this.setKv("task_queue", queue);
       this.pushHistory("user", "task", input);
       const reply = decision.reply || `Finishing your current task first — I'm pre-planning "${qTask.title}" in the background and will run it right after.`;
+      const spoken = decision.spokenText || "Queued behind current task.";
       this.pushHistory("vesta", "chat", reply);
       this.emitQueueUpdate(ws);
-      this.send(ws, makeEnvelope("CHAT_REPLY", { text: reply, spokenText: decision.spokenText || "Queued behind current task.", mode: "QUEUE_AFTER_A", provider: decision.provider, latencyMs: decision.latencyMs }));
+      this.send(ws, makeEnvelope("CHAT_REPLY", { text: reply, spokenText: spoken, spokenSummary: spoken, mode: "QUEUE_AFTER_A", provider: decision.provider, latencyMs: decision.latencyMs }));
       void this.prePlanQueuedTask(ws, qTask.taskId, input);
       return;
     }
@@ -770,7 +806,9 @@ export class VestaSessionDO extends DurableObject<Env> {
       this.setKv("foreground_task", newTask);
       this.pushHistory("user", "task", input);
       this.emitQueueUpdate(ws);
-      this.send(ws, makeEnvelope("CHAT_REPLY", { text: decision.reply || `Paused previous task. Handling "${newTask.title}" now.`, spokenText: decision.spokenText || "Switching to urgent task.", mode: "PREEMPT_PAUSE_A", latencyMs: decision.latencyMs }));
+      const reply = decision.reply || `Paused previous task. Handling "${newTask.title}" now.`;
+      const spoken = decision.spokenText || "Switching to urgent task.";
+      this.send(ws, makeEnvelope("CHAT_REPLY", { text: reply, spokenText: spoken, spokenSummary: spoken, mode: "PREEMPT_PAUSE_A", latencyMs: decision.latencyMs }));
       await this.runLoopTick(ws, newTask, supportsClosedLoop);
       return;
     }
@@ -785,7 +823,9 @@ export class VestaSessionDO extends DurableObject<Env> {
         fg.lastActivityAt = Date.now();
         this.setKv("foreground_task", fg);
         this.pushHistory("user", "task", input);
-        this.send(ws, makeEnvelope("CHAT_REPLY", { text: decision.reply || "Updated the active task.", spokenText: decision.spokenText || "Adjusting current task.", mode: "MODIFY_ACTIVE", latencyMs: decision.latencyMs }));
+        const reply = decision.reply || "Updated the active task.";
+        const spoken = decision.spokenText || "Adjusting current task.";
+        this.send(ws, makeEnvelope("CHAT_REPLY", { text: reply, spokenText: spoken, spokenSummary: spoken, mode: "MODIFY_ACTIVE", latencyMs: decision.latencyMs }));
         await this.runLoopTick(ws, fg, supportsClosedLoop);
         return;
       }
@@ -799,7 +839,7 @@ export class VestaSessionDO extends DurableObject<Env> {
         restored.lastActivityAt = Date.now();
         this.setKv("foreground_task", restored);
         this.emitQueueUpdate(ws);
-        this.send(ws, makeEnvelope("CHAT_REPLY", { text: `Resuming "${restored.title}".`, spokenText: "Resuming task.", mode: "RESUME_PAUSED", latencyMs: decision.latencyMs }));
+        this.send(ws, makeEnvelope("CHAT_REPLY", { text: `Resuming "${restored.title}".`, spokenText: "Resuming task.", spokenSummary: "Resuming task.", mode: "RESUME_PAUSED", latencyMs: decision.latencyMs }));
         await this.runLoopTick(ws, restored, supportsClosedLoop);
         return;
       }
@@ -874,7 +914,8 @@ export class VestaSessionDO extends DurableObject<Env> {
         ws,
         makeEnvelope("CHAT_REPLY", {
           text: `${pTask.title}\n\n${summaryChat.reply}`,
-          spokenText: `Finished ${pTask.title}.`,
+          spokenText: `Finished ${pTask.title}. ${summaryChat.spokenText}`.slice(0, 2200),
+          spokenSummary: `Finished ${pTask.title}. ${summaryChat.spokenSummary}`.slice(0, 240),
           mode: "RUN_PARALLEL_RESULT",
           latencyMs: Date.now() - pTask.startedAt,
           provider: summaryChat.provider,
@@ -887,6 +928,7 @@ export class VestaSessionDO extends DurableObject<Env> {
           makeEnvelope("CHAT_REPLY", {
             text: `Parallel task "${pTask.title}" failed: ${err instanceof Error ? err.message : String(err)}`,
             spokenText: "Parallel task failed.",
+            spokenSummary: "Parallel task failed.",
             mode: "RUN_PARALLEL_RESULT",
           })
         );
@@ -920,7 +962,7 @@ export class VestaSessionDO extends DurableObject<Env> {
         };
         this.setKv("foreground_task", active);
         this.emitQueueUpdate(ws);
-        this.send(ws, makeEnvelope("CHAT_REPLY", { text: `Starting queued task now: "${next.title}".`, spokenText: `Now starting ${next.title}.`, mode: "QUEUE_PROMOTED" }));
+        this.send(ws, makeEnvelope("CHAT_REPLY", { text: `Starting queued task now: "${next.title}".`, spokenText: `Now starting ${next.title}.`, spokenSummary: `Now starting ${next.title}.`, mode: "QUEUE_PROMOTED" }));
         await this.runLoopTick(ws, active, supportsClosedLoop);
         return;
       }
@@ -928,7 +970,7 @@ export class VestaSessionDO extends DurableObject<Env> {
       const paused = this.getKv<ActiveTask[]>("paused_tasks", []);
       this.emitQueueUpdate(ws);
       if (paused.length > 0) {
-        this.send(ws, makeEnvelope("CHAT_REPLY", { text: `You still have "${paused[paused.length - 1].title}" paused. Say "resume" whenever you want me to finish it.`, spokenText: "Say resume to finish your paused task.", mode: "PAUSED_REMINDER" }));
+        this.send(ws, makeEnvelope("CHAT_REPLY", { text: `You still have "${paused[paused.length - 1].title}" paused. Say "resume" whenever you want me to finish it.`, spokenText: "Say resume to finish your paused task.", spokenSummary: "Say resume to finish your paused task.", mode: "PAUSED_REMINDER" }));
       }
       this.send(ws, makeEnvelope("STATE_UPDATE", { state: "IDLE" }));
     } catch {
@@ -1095,7 +1137,7 @@ export class VestaSessionDO extends DurableObject<Env> {
 
     if (!supportsClosedLoop) {
       this.setKv("foreground_task", null);
-      this.send(ws, makeEnvelope("TASK_COMPLETE", { taskId: task.taskId, verified: false, summary: "Update VESTA Android app to v0.6 to run this action.", totalMs: Date.now() - task.startedAt }));
+      this.send(ws, makeEnvelope("TASK_COMPLETE", { taskId: task.taskId, verified: false, summary: "Update VESTA Android app to v0.7 to run this action.", totalMs: Date.now() - task.startedAt }));
       await this.promoteNextOrIdle(ws, false);
       return;
     }
@@ -1133,8 +1175,16 @@ export default {
       return Response.json({
         ok: true,
         service: "vesta-core-edge",
-        version: "0.6.0",
-        features: ["persistent-spine", "user-takeover", "stale-watchdog", "dual-lane-chat", "multitask-queue"],
+        version: "0.7.0",
+        features: [
+          "persistent-spine",
+          "user-takeover",
+          "stale-watchdog",
+          "dual-lane-chat",
+          "multitask-queue",
+          "full-spoken-answers",
+          "nbest-speech-candidates",
+        ],
         providers: providers.length ? providers : ["local-reflex"],
         githubTokenConfigured: Boolean(env.GITHUB_TOKEN),
         tavilyConfigured: Boolean(env.TAVILY_API_KEY),
@@ -1145,6 +1195,6 @@ export default {
       const sessionKey = url.searchParams.get("session") || "primary";
       return env.VESTA_SESSION.get(env.VESTA_SESSION.idFromName(sessionKey)).fetch(request);
     }
-    return new Response("VESTA | NECTRRA Edge Orchestrator v0.6", { status: 200 });
+    return new Response("VESTA | NECTRRA Edge Orchestrator v0.7", { status: 200 });
   },
 } satisfies ExportedHandler<Env>;

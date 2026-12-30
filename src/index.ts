@@ -121,6 +121,44 @@ function timingSafeEqualStr(a: string, b: string): boolean {
   return diff === 0;
 }
 
+async function mintGeminiLiveToken(apiKey?: string): Promise<Record<string, unknown>> {
+  if (!apiKey) {
+    return { ok: false, error: "GEMINI_API_KEY secret is not configured in Cloudflare." };
+  }
+  try {
+    const expireTime = new Date(Date.now() + 30 * 60 * 1000).toISOString();
+    const newSessionExpireTime = new Date(Date.now() + 2 * 60 * 1000).toISOString();
+    const res = await fetch("https://generativelanguage.googleapis.com/v1beta/auth_tokens", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-goog-api-key": apiKey,
+      },
+      body: JSON.stringify({
+        uses: 1,
+        expireTime,
+        newSessionExpireTime,
+      }),
+    });
+    if (!res.ok) {
+      return { ok: false, error: `Gemini auth_tokens HTTP ${res.status}` };
+    }
+    const data = (await res.json()) as { name?: string };
+    if (!data.name) {
+      return { ok: false, error: "Empty ephemeral token response." };
+    }
+    return {
+      ok: true,
+      token: data.name,
+      model: "models/gemini-live-1",
+      wsUrl: `wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContentConstrained?access_token=${encodeURIComponent(data.name)}`,
+      expireTime,
+    };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
 function isSafePublicUrl(rawUrl: string): boolean {
   try {
     const u = new URL(rawUrl);
@@ -161,7 +199,7 @@ async function runEdgeWebSearch(query: string, tavilyKey?: string): Promise<{ ok
 
   try {
     const res = await fetch(`https://html.duckduckgo.com/html/?q=${encodeURIComponent(q)}`, {
-      headers: { "User-Agent": "Mozilla/5.0 (Linux; Android 15) VESTA-NECTRRA/0.8" },
+      headers: { "User-Agent": "Mozilla/5.0 (Linux; Android 15) VESTA-NECTRRA/0.8.5" },
     });
     if (res.ok) {
       const html = await res.text();
@@ -183,7 +221,7 @@ async function runEdgeWebSearch(query: string, tavilyKey?: string): Promise<{ ok
   try {
     const res = await fetch(
       `https://en.wikipedia.org/w/api.php?action=opensearch&search=${encodeURIComponent(q)}&limit=5&namespace=0&format=json`,
-      { headers: { "User-Agent": "VESTA-NECTRRA/0.8" } }
+      { headers: { "User-Agent": "VESTA-NECTRRA/0.8.5" } }
     );
     if (res.ok) {
       const data = (await res.json()) as [string, string[], string[], string[]];
@@ -201,7 +239,7 @@ async function runEdgeWebFetch(urlStr: string): Promise<{ ok: boolean; detail: s
   if (!isSafePublicUrl(urlStr)) return { ok: false, detail: "Blocked non-public or invalid URL." };
   const res = await fetch(urlStr, {
     redirect: "manual",
-    headers: { "User-Agent": "VESTA-NECTRRA/0.8 (+personal-agent)" },
+    headers: { "User-Agent": "VESTA-NECTRRA/0.8.5 (+personal-agent)" },
   });
   const target =
     res.status >= 300 && res.status < 400 && res.headers.get("location")
@@ -209,7 +247,7 @@ async function runEdgeWebFetch(urlStr: string): Promise<{ ok: boolean; detail: s
       : null;
   const finalRes =
     target && isSafePublicUrl(target)
-      ? await fetch(target, { redirect: "manual", headers: { "User-Agent": "VESTA-NECTRRA/0.8 (+personal-agent)" } })
+      ? await fetch(target, { redirect: "manual", headers: { "User-Agent": "VESTA-NECTRRA/0.8.5 (+personal-agent)" } })
       : res;
   const clean = (await finalRes.text())
     .replace(/<script[\s\S]*?<\/script>/gi, " ")
@@ -231,7 +269,7 @@ async function runEdgeGitHubApi(params: Record<string, unknown>, token?: string)
   }
   const headers: Record<string, string> = {
     Accept: "application/vnd.github+json",
-    "User-Agent": "VESTA-NECTRRA/0.8",
+    "User-Agent": "VESTA-NECTRRA/0.8.5",
     "X-GitHub-Api-Version": "2022-11-28",
   };
   if (token) headers.Authorization = `Bearer ${token}`;
@@ -305,11 +343,9 @@ export class VestaSessionDO extends DurableObject<Env> {
     const norm = normalizeCommand(command);
     const recent = this.getKv<RecentCommand[]>("recent_commands", []);
 
-    // Drop exact envelope ID retries permanently (last 50)
     if (envelopeId && recent.some((r) => r.id === envelopeId)) {
       return true;
     }
-    // Drop identical normalized commands within 8s unless user intentionally asked to repeat/adjust
     if (!ALLOW_REPEAT_PATTERN.test(command) && recent.some((r) => r.norm === norm && now - r.at < DUPLICATE_WINDOW_MS)) {
       return true;
     }
@@ -527,7 +563,7 @@ export class VestaSessionDO extends DurableObject<Env> {
           ws,
           makeEnvelope("READY", {
             server: "vesta-core-edge",
-            version: "0.8.0",
+            version: "0.8.5",
             activeTier: providers.length ? "T1" : "T0",
             providers: providers.length ? providers : ["local-reflex"],
             memoryCount: this.getMemories().length,
@@ -546,6 +582,13 @@ export class VestaSessionDO extends DurableObject<Env> {
 
       if (envelope.type === "KILL_SWITCH") {
         this.cancelAll(ws, "Emergency stop triggered.");
+        return;
+      }
+
+      if (envelope.type === "REQUEST_LIVE_TOKEN") {
+        const result = await mintGeminiLiveToken(this.env.GEMINI_API_KEY);
+        this.logAudit("LIVE_TOKEN", 0, result.ok ? "Minted ephemeral gemini-live-1 token" : String(result.error));
+        this.send(ws, makeEnvelope("LIVE_TOKEN", result, envelope.id));
         return;
       }
 
@@ -672,7 +715,6 @@ export class VestaSessionDO extends DurableObject<Env> {
         const command = String(envelope.payload?.command ?? "").trim();
         if (!command) return;
 
-        // Layer 1 Idempotency Guard: stop duplicate commands BEFORE even hitting the Arbiter
         if (this.isDuplicateUserCommand(envelope.id, command)) {
           this.logAudit("DEDUP_DROPPED", 0, `Skipped duplicate: ${command.slice(0, 90)}`);
           return;
@@ -1079,7 +1121,6 @@ export class VestaSessionDO extends DurableObject<Env> {
     approved: boolean,
     supportsClosedLoop: boolean
   ): Promise<void> {
-    // Layer 2 Idempotency Guard: never repeat an already-succeeded action in the same task
     const fp = actionFingerprint(step);
     const fps = task.succeededFingerprints ?? [];
     if (IDEMPOTENT_ACTIONS.has(step.action) && fps.includes(fp)) {
@@ -1141,7 +1182,7 @@ export class VestaSessionDO extends DurableObject<Env> {
 
     if (!supportsClosedLoop) {
       this.setKv("foreground_task", null);
-      this.send(ws, makeEnvelope("TASK_COMPLETE", { taskId: task.taskId, verified: false, summary: "Update VESTA Android app to v0.8 to run this action.", totalMs: Date.now() - task.startedAt }));
+      this.send(ws, makeEnvelope("TASK_COMPLETE", { taskId: task.taskId, verified: false, summary: "Update VESTA Android app to v0.8.5 to run this action.", totalMs: Date.now() - task.startedAt }));
       await this.promoteNextOrIdle(ws, false);
       return;
     }
@@ -1168,8 +1209,11 @@ export default {
       return Response.json({
         ok: true,
         service: "vesta-core-edge",
-        version: "0.8.0",
+        version: "0.8.5",
         features: [
+          "set-of-marks-vision",
+          "settle-detection",
+          "gemini-live-ephemeral-token",
           "idempotency-dedup",
           "action-fingerprint-guard",
           "deep-os-tools",
@@ -1188,6 +1232,6 @@ export default {
       const sessionKey = url.searchParams.get("session") || "primary";
       return env.VESTA_SESSION.get(env.VESTA_SESSION.idFromName(sessionKey)).fetch(request);
     }
-    return new Response("VESTA | NECTRRA Edge Orchestrator v0.8", { status: 200 });
+    return new Response("VESTA | NECTRRA Edge Orchestrator v0.8.5", { status: 200 });
   },
 } satisfies ExportedHandler<Env>;

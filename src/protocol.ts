@@ -7,6 +7,7 @@ export type OutgoingType =
   | "TASK_COMPLETE"
   | "CHAT_REPLY"
   | "QUEUE_UPDATE"
+  | "LIVE_TOKEN"
   | "PONG"
   | "ERROR";
 
@@ -18,6 +19,7 @@ export type IncomingType =
   | "ACTION_RESULT"
   | "APPROVAL_DECISION"
   | "USER_TAKEOVER"
+  | "REQUEST_LIVE_TOKEN"
   | "PING"
   | "KILL_SWITCH";
 

@@ -12,6 +12,7 @@ import {
   type MemoryItem,
   type PlaybookItem,
   type RouterEnv,
+  type ScreenSnapshot,
   type StepObservation,
 } from "./router";
 
@@ -34,6 +35,8 @@ interface ActiveTask {
   stepCount: number;
   targetPackage: string;
   lastActivityAt: number;
+  lastScreenHash: string;
+  stuckCount: number;
   pendingStep: PlannedStep | null;
   awaitingApprovalId: string | null;
   succeededFingerprints: string[];
@@ -65,6 +68,7 @@ interface RecentCommand {
 
 const MAX_STEPS = 16;
 const STALE_TASK_TTL_MS = 90_000;
+const ACTION_DEADMAN_MS = 25_000;
 const DUPLICATE_WINDOW_MS = 8_000;
 
 const ALLOW_REPEAT_PATTERN =
@@ -91,6 +95,18 @@ const IDEMPOTENT_ACTIONS = new Set([
   "lock_screen",
 ]);
 
+const SCREEN_MUTATION_ACTIONS = new Set([
+  "click_node",
+  "click_text",
+  "tap_xy",
+  "double_tap_xy",
+  "long_press_xy",
+  "swipe_xy",
+  "scroll",
+  "type_text",
+  "global_action",
+]);
+
 function normalizeCommand(cmd: string): string {
   return cmd.toLowerCase().replace(/[^\w\s]/g, "").replace(/\s+/g, " ").trim();
 }
@@ -109,7 +125,7 @@ function actionFingerprint(step: PlannedStep): string {
 
 function isAbortLike(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err);
-  return /aborted|newer_input|interrupt|kill_switch|preempted|modified|user_takeover|ws_closed/i.test(msg);
+  return /aborted|newer_input|interrupt|kill_switch|preempted|modified|user_takeover|ws_closed|loser|parent_cancelled/i.test(msg);
 }
 
 function timingSafeEqualStr(a: string, b: string): boolean {
@@ -120,6 +136,19 @@ function timingSafeEqualStr(a: string, b: string): boolean {
   let diff = 0;
   for (let i = 0; i < ab.length; i++) diff |= ab[i] ^ bb[i];
   return diff === 0;
+}
+
+function parseScreenSnapshot(raw: unknown): ScreenSnapshot | null {
+  if (!raw || typeof raw !== "object") return null;
+  const r = raw as Record<string, unknown>;
+  const text = String(r.text ?? "").trim();
+  if (!text) return null;
+  return {
+    packageName: String(r.packageName ?? r.package ?? ""),
+    hash: String(r.hash ?? ""),
+    capturedAt: Number(r.capturedAt ?? Date.now()),
+    text: text.slice(0, 5_000),
+  };
 }
 
 async function mintGeminiLiveToken(apiKey?: string): Promise<Record<string, unknown>> {
@@ -187,7 +216,7 @@ async function runEdgeWebSearch(query: string, tavilyKey?: string): Promise<{ ok
 
   try {
     const res = await fetch(`https://html.duckduckgo.com/html/?q=${encodeURIComponent(q)}`, {
-      headers: { "User-Agent": "Mozilla/5.0 (Linux; Android 15) VESTA-NECTRRA/0.9" },
+      headers: { "User-Agent": "Mozilla/5.0 (Linux; Android 15) VESTA-NECTRRA/1.0" },
     });
     if (res.ok) {
       const html = await res.text();
@@ -209,7 +238,7 @@ async function runEdgeWebSearch(query: string, tavilyKey?: string): Promise<{ ok
   try {
     const res = await fetch(
       `https://en.wikipedia.org/w/api.php?action=opensearch&search=${encodeURIComponent(q)}&limit=5&namespace=0&format=json`,
-      { headers: { "User-Agent": "VESTA-NECTRRA/0.9" } }
+      { headers: { "User-Agent": "VESTA-NECTRRA/1.0" } }
     );
     if (res.ok) {
       const data = (await res.json()) as [string, string[], string[], string[]];
@@ -227,7 +256,7 @@ async function runEdgeWebFetch(urlStr: string): Promise<{ ok: boolean; detail: s
   if (!isSafePublicUrl(urlStr)) return { ok: false, detail: "Blocked non-public or invalid URL." };
   const res = await fetch(urlStr, {
     redirect: "manual",
-    headers: { "User-Agent": "VESTA-NECTRRA/0.9 (+personal-agent)" },
+    headers: { "User-Agent": "VESTA-NECTRRA/1.0 (+personal-agent)" },
   });
   const target =
     res.status >= 300 && res.status < 400 && res.headers.get("location")
@@ -235,7 +264,7 @@ async function runEdgeWebFetch(urlStr: string): Promise<{ ok: boolean; detail: s
       : null;
   const finalRes =
     target && isSafePublicUrl(target)
-      ? await fetch(target, { redirect: "manual", headers: { "User-Agent": "VESTA-NECTRRA/0.9 (+personal-agent)" } })
+      ? await fetch(target, { redirect: "manual", headers: { "User-Agent": "VESTA-NECTRRA/1.0 (+personal-agent)" } })
       : res;
   const clean = (await finalRes.text())
     .replace(/<script[\s\S]*?<\/script>/gi, " ")
@@ -257,7 +286,7 @@ async function runEdgeGitHubApi(params: Record<string, unknown>, token?: string)
   }
   const headers: Record<string, string> = {
     Accept: "application/vnd.github+json",
-    "User-Agent": "VESTA-NECTRRA/0.9",
+    "User-Agent": "VESTA-NECTRRA/1.0",
     "X-GitHub-Api-Version": "2022-11-28",
   };
   if (token) headers.Authorization = `Bearer ${token}`;
@@ -272,10 +301,9 @@ async function runEdgeGitHubApi(params: Record<string, unknown>, token?: string)
 
 export class VestaSessionDO extends DurableObject<Env> {
   private activeAbort: AbortController | null = null;
-  private arbiterAbort: AbortController | null = null;
+  private intakeChain: Promise<void> = Promise.resolve();
   private parallelTasks = new Map<string, ParallelTask>();
   private parallelAborts = new Map<string, AbortController>();
-  private latestUiContext = "";
   private pendingScreenImage: string | null = null;
 
   constructor(ctx: DurableObjectState, env: Env) {
@@ -326,6 +354,117 @@ export class VestaSessionDO extends DurableObject<Env> {
     this.ctx.storage.sql.exec("INSERT OR REPLACE INTO kv (k, v) VALUES (?, ?)", key, JSON.stringify(value));
   }
 
+  private getLatestScreen(): ScreenSnapshot | null {
+    return this.getKv<ScreenSnapshot | null>("latest_screen", null);
+  }
+
+  private saveLatestScreen(snap: ScreenSnapshot | null): void {
+    this.setKv("latest_screen", snap);
+  }
+
+  private broadcast(msg: VestaEnvelope): void {
+    const serialized = JSON.stringify(msg);
+    for (const sock of this.ctx.getWebSockets()) {
+      const meta = sock.deserializeAttachment() as SocketMeta | null;
+      if (meta?.authenticated) {
+        try {
+          sock.send(serialized);
+        } catch {
+          // Socket already closed
+        }
+      }
+    }
+  }
+
+  private sendDirect(ws: WebSocket, msg: VestaEnvelope): void {
+    try {
+      ws.send(JSON.stringify(msg));
+    } catch {
+      // Socket closed
+    }
+  }
+
+  private hasClosedLoopClient(): boolean {
+    for (const sock of this.ctx.getWebSockets()) {
+      const meta = sock.deserializeAttachment() as SocketMeta | null;
+      if (meta?.authenticated && meta.supportsClosedLoop) return true;
+    }
+    return false;
+  }
+
+  private async armDeadmanAlarm(): Promise<void> {
+    try {
+      await this.ctx.storage.setAlarm(Date.now() + ACTION_DEADMAN_MS);
+    } catch {
+      // Ignore alarm scheduling edge case
+    }
+  }
+
+  private async clearDeadmanAlarm(): Promise<void> {
+    try {
+      await this.ctx.storage.deleteAlarm();
+    } catch {
+      // Ignore
+    }
+  }
+
+  async alarm(): Promise<void> {
+    const fg = this.getKv<ActiveTask | null>("foreground_task", null);
+    if (!fg || fg.awaitingApprovalId || !fg.pendingStep) return;
+
+    const elapsed = Date.now() - (fg.lastActivityAt || fg.startedAt);
+    if (elapsed < ACTION_DEADMAN_MS - 2_000) {
+      await this.armDeadmanAlarm();
+      return;
+    }
+
+    const stalledStep = fg.pendingStep;
+    fg.pendingStep = null;
+    fg.awaitingApprovalId = null;
+    const paused = this.getKv<ActiveTask[]>("paused_tasks", []);
+    paused.push(fg);
+    this.setKv("paused_tasks", paused.slice(-3));
+    this.setKv("foreground_task", null);
+    this.pendingScreenImage = null;
+    this.logAudit("DEADMAN_PAUSED", 1, `No result from phone for "${stalledStep.title}" after 25s; paused safely.`);
+    this.emitQueueUpdate();
+    this.broadcast(makeEnvelope("STATE_UPDATE", { state: "IDLE", spokenText: "Paused timed-out step." }));
+    this.broadcast(
+      makeEnvelope("CHAT_REPLY", {
+        text: `Step "${stalledStep.title}" didn't respond within 25 seconds (connection blip or app freeze), so I paused "${fg.title}" safely. Say "resume" whenever you want to retry.`,
+        spokenText: "A step timed out, so I paused that task safely.",
+        spokenSummary: "Paused timed-out task.",
+        mode: "DEADMAN_PAUSED",
+      })
+    );
+    this.emitStateSync();
+  }
+
+  private emitStateSync(target?: WebSocket): void {
+    const fg = this.getKv<ActiveTask | null>("foreground_task", null);
+    const queue = this.getKv<QueuedTask[]>("task_queue", []);
+    const paused = this.getKv<ActiveTask[]>("paused_tasks", []);
+    const screen = this.getLatestScreen();
+    const envMsg = makeEnvelope("STATE_SYNC", {
+      state: fg ? (fg.awaitingApprovalId ? "AWAITING_APPROVAL" : fg.pendingStep ? "ACTING" : "PLANNING") : "IDLE",
+      active: fg
+        ? {
+            taskId: fg.taskId,
+            title: fg.title,
+            stepCount: fg.stepCount,
+            targetPackage: fg.targetPackage,
+            pendingStepId: fg.pendingStep?.stepId ?? null,
+          }
+        : null,
+      queuedCount: queue.length,
+      pausedCount: paused.length,
+      parallelCount: this.parallelTasks.size,
+      latestPackage: screen?.packageName ?? "",
+    });
+    if (target) this.sendDirect(target, envMsg);
+    else this.broadcast(envMsg);
+  }
+
   private isDuplicateUserCommand(envelopeId: string, command: string, isBargeIn: boolean): boolean {
     const now = Date.now();
     const norm = normalizeCommand(command);
@@ -339,7 +478,7 @@ export class VestaSessionDO extends DurableObject<Env> {
     }
 
     recent.push({ id: envelopeId, norm, at: now });
-    this.setKv("recent_commands", recent.slice(-50));
+    this.setKv("recent_commands", recent.slice(-60));
     return false;
   }
 
@@ -396,22 +535,11 @@ export class VestaSessionDO extends DurableObject<Env> {
     this.ctx.storage.sql.exec("DELETE FROM playbooks WHERE id = ?", id);
   }
 
-  private emitMemorySnapshot(ws: WebSocket, replyToId?: string): void {
+  private emitMemorySnapshot(target: WebSocket, replyToId?: string): void {
     const recentAudit = this.ctx.storage.sql
       .exec("SELECT id, created_at, event_type, risk_tier, summary FROM audit_log ORDER BY created_at DESC LIMIT 25")
       .toArray();
-    this.send(
-      ws,
-      makeEnvelope(
-        "MEMORY_SNAPSHOT",
-        {
-          memories: this.getMemories(),
-          playbooks: this.getPlaybooks(),
-          recentAudit,
-        },
-        replyToId
-      )
-    );
+    this.sendDirect(target, makeEnvelope("MEMORY_SNAPSHOT", { memories: this.getMemories(), playbooks: this.getPlaybooks(), recentAudit }, replyToId));
   }
 
   private pushHistory(role: "user" | "vesta", lane: "chat" | "task", text: string): void {
@@ -420,7 +548,7 @@ export class VestaSessionDO extends DurableObject<Env> {
     this.setKv("history", hist.slice(-14));
   }
 
-  private expireStaleTaskIfNeeded(ws: WebSocket, notify: boolean): void {
+  private expireStaleTaskIfNeeded(notify: boolean): void {
     const fg = this.getKv<ActiveTask | null>("foreground_task", null);
     if (!fg || fg.awaitingApprovalId) return;
     if (Date.now() - (fg.lastActivityAt || fg.startedAt) <= STALE_TASK_TTL_MS) return;
@@ -428,24 +556,26 @@ export class VestaSessionDO extends DurableObject<Env> {
     this.activeAbort?.abort("stale_expired");
     this.activeAbort = null;
     this.pendingScreenImage = null;
+    void this.clearDeadmanAlarm();
     fg.pendingStep = null;
     const paused = this.getKv<ActiveTask[]>("paused_tasks", []);
     paused.push(fg);
     this.setKv("paused_tasks", paused.slice(-3));
     this.setKv("foreground_task", null);
     this.logAudit("TASK_STALE_PAUSED", 0, `Auto-paused stale task: ${fg.title}`);
-    this.emitQueueUpdate(ws);
+    this.emitQueueUpdate();
     if (notify) {
-      this.send(ws, makeEnvelope("CHAT_REPLY", { text: `Paused idle task "${fg.title}". Say "resume" to continue.`, spokenText: "Paused your idle previous task.", spokenSummary: "Paused your idle previous task.", mode: "STALE_PAUSED" }));
+      this.broadcast(makeEnvelope("CHAT_REPLY", { text: `Paused idle task "${fg.title}". Say "resume" to continue.`, spokenText: "Paused your idle previous task.", spokenSummary: "Paused your idle previous task.", mode: "STALE_PAUSED" }));
     }
   }
 
-  private pauseForegroundTask(ws: WebSocket, reason: string, userMessage: string, spoken: string): void {
+  private pauseForegroundTask(reason: string, userMessage: string, spoken: string): void {
     const fg = this.getKv<ActiveTask | null>("foreground_task", null);
     if (!fg) return;
     this.activeAbort?.abort(reason);
     this.activeAbort = null;
     this.pendingScreenImage = null;
+    void this.clearDeadmanAlarm();
     fg.pendingStep = null;
     fg.awaitingApprovalId = null;
     const paused = this.getKv<ActiveTask[]>("paused_tasks", []);
@@ -453,15 +583,16 @@ export class VestaSessionDO extends DurableObject<Env> {
     this.setKv("paused_tasks", paused.slice(-3));
     this.setKv("foreground_task", null);
     this.logAudit("USER_TAKEOVER", 0, `${reason}: ${fg.title}`);
-    this.emitQueueUpdate(ws);
-    this.send(ws, makeEnvelope("STATE_UPDATE", { state: "IDLE", spokenText: spoken }));
-    this.send(ws, makeEnvelope("CHAT_REPLY", { text: userMessage, spokenText: spoken, spokenSummary: spoken, mode: "USER_TAKEOVER" }));
+    this.emitQueueUpdate();
+    this.broadcast(makeEnvelope("STATE_UPDATE", { state: "IDLE", spokenText: spoken }));
+    this.broadcast(makeEnvelope("CHAT_REPLY", { text: userMessage, spokenText: spoken, spokenSummary: spoken, mode: "USER_TAKEOVER" }));
   }
 
   private buildSummary(): ActiveSummary {
     const fg = this.getKv<ActiveTask | null>("foreground_task", null);
     const queue = this.getKv<QueuedTask[]>("task_queue", []);
     const paused = this.getKv<ActiveTask[]>("paused_tasks", []);
+    const screen = this.getLatestScreen();
     return {
       hasForeground: Boolean(fg),
       foregroundCommand: fg?.command ?? "",
@@ -469,15 +600,15 @@ export class VestaSessionDO extends DurableObject<Env> {
       queuedCount: queue.length,
       pausedCount: paused.length,
       parallelCommands: [...this.parallelTasks.values()].map((p) => p.title),
+      activePackage: screen?.packageName ?? "",
     };
   }
 
-  private emitQueueUpdate(ws: WebSocket): void {
+  private emitQueueUpdate(): void {
     const fg = this.getKv<ActiveTask | null>("foreground_task", null);
     const queue = this.getKv<QueuedTask[]>("task_queue", []);
     const paused = this.getKv<ActiveTask[]>("paused_tasks", []);
-    this.send(
-      ws,
+    this.broadcast(
       makeEnvelope("QUEUE_UPDATE", {
         active: fg ? { taskId: fg.taskId, title: fg.title, stepCount: fg.stepCount, targetPackage: fg.targetPackage } : null,
         queued: queue.map((q) => ({ taskId: q.taskId, title: q.title, prePlanReady: q.prePlanReady, prePlanHint: q.prePlanHint })),
@@ -502,14 +633,6 @@ export class VestaSessionDO extends DurableObject<Env> {
     }
   }
 
-  private send(ws: WebSocket, msg: VestaEnvelope): void {
-    try {
-      ws.send(JSON.stringify(msg));
-    } catch {
-      // Socket closed
-    }
-  }
-
   async fetch(request: Request): Promise<Response> {
     if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
       return new Response("Expected WebSocket Upgrade", { status: 426 });
@@ -528,12 +651,12 @@ export class VestaSessionDO extends DurableObject<Env> {
       try {
         envelope = JSON.parse(raw) as VestaEnvelope<Record<string, unknown>>;
       } catch {
-        this.send(ws, makeEnvelope("ERROR", { code: "BAD_JSON", message: "Invalid JSON envelope" }));
+        this.sendDirect(ws, makeEnvelope("ERROR", { code: "BAD_JSON", message: "Invalid JSON envelope" }));
         return;
       }
 
       if (envelope.type === "PING") {
-        this.send(ws, makeEnvelope("PONG", { ok: true, serverTime: Date.now() }, envelope.id));
+        this.sendDirect(ws, makeEnvelope("PONG", { ok: true, serverTime: Date.now() }, envelope.id));
         return;
       }
 
@@ -551,7 +674,7 @@ export class VestaSessionDO extends DurableObject<Env> {
 
         if (!expected || !timingSafeEqualStr(token, expected)) {
           this.logAudit("AUTH_FAILED", 2, `Rejected pairing from ${deviceId}`);
-          this.send(ws, makeEnvelope("ERROR", { code: "UNAUTHORIZED", message: "Invalid pairing token" }));
+          this.sendDirect(ws, makeEnvelope("ERROR", { code: "UNAUTHORIZED", message: "Invalid pairing token" }));
           ws.close(1008, "Unauthorized");
           return;
         }
@@ -559,36 +682,37 @@ export class VestaSessionDO extends DurableObject<Env> {
         ws.serializeAttachment({ authenticated: true, deviceId, supportsClosedLoop } satisfies SocketMeta);
         const providers = listConfiguredProviders(this.env);
         this.logAudit("AUTH_OK", 0, `Paired ${deviceId} (closedLoop=${supportsClosedLoop})`);
-        this.send(
+        this.sendDirect(
           ws,
           makeEnvelope("READY", {
             server: "vesta-core-edge",
-            version: "0.9.0",
+            version: "1.0.0",
             activeTier: providers.length ? "T1" : "T0",
             providers: providers.length ? providers : ["local-reflex"],
             memoryCount: this.getMemories().length,
             playbookCount: this.getPlaybooks().length,
           })
         );
-        this.expireStaleTaskIfNeeded(ws, false);
-        this.emitQueueUpdate(ws);
+        this.expireStaleTaskIfNeeded(false);
+        this.emitQueueUpdate();
+        this.emitStateSync(ws);
         return;
       }
 
       if (!meta.authenticated) {
-        this.send(ws, makeEnvelope("ERROR", { code: "AUTH_REQUIRED", message: "Send AUTH first" }));
+        this.sendDirect(ws, makeEnvelope("ERROR", { code: "AUTH_REQUIRED", message: "Send AUTH first" }));
         return;
       }
 
       if (envelope.type === "KILL_SWITCH") {
-        this.cancelAll(ws, "Emergency stop triggered.");
+        this.cancelAll("Emergency stop triggered.");
+        this.sendDirect(ws, makeEnvelope("ACK", { status: "stopped" }, envelope.id));
         return;
       }
 
       if (envelope.type === "REQUEST_LIVE_TOKEN") {
         const result = await mintGeminiLiveToken(this.env.GEMINI_API_KEY);
-        this.logAudit("LIVE_TOKEN", 0, result.ok ? "Minted ephemeral gemini-live-1 token" : String(result.error));
-        this.send(ws, makeEnvelope("LIVE_TOKEN", result, envelope.id));
+        this.sendDirect(ws, makeEnvelope("LIVE_TOKEN", result, envelope.id));
         return;
       }
 
@@ -597,11 +721,7 @@ export class VestaSessionDO extends DurableObject<Env> {
         return;
       }
       if (envelope.type === "UPSERT_MEMORY") {
-        this.saveMemory({
-          category: String(envelope.payload?.category ?? "fact"),
-          key: String(envelope.payload?.key ?? ""),
-          value: String(envelope.payload?.value ?? ""),
-        });
+        this.saveMemory({ category: String(envelope.payload?.category ?? "fact"), key: String(envelope.payload?.key ?? ""), value: String(envelope.payload?.value ?? "") });
         this.emitMemorySnapshot(ws, envelope.id);
         return;
       }
@@ -611,11 +731,7 @@ export class VestaSessionDO extends DurableObject<Env> {
         return;
       }
       if (envelope.type === "UPSERT_PLAYBOOK") {
-        this.savePlaybook({
-          id: envelope.payload?.id ? String(envelope.payload.id) : undefined,
-          app: String(envelope.payload?.app ?? "general"),
-          rule: String(envelope.payload?.rule ?? ""),
-        });
+        this.savePlaybook({ id: envelope.payload?.id ? String(envelope.payload.id) : undefined, app: String(envelope.payload?.app ?? "general"), rule: String(envelope.payload?.rule ?? "") });
         this.emitMemorySnapshot(ws, envelope.id);
         return;
       }
@@ -628,31 +744,32 @@ export class VestaSessionDO extends DurableObject<Env> {
       if (envelope.type === "INTERRUPT") {
         this.activeAbort?.abort("interrupt");
         this.activeAbort = null;
-        this.arbiterAbort?.abort("interrupt");
-        this.arbiterAbort = null;
         this.logAudit("INTERRUPT", 0, String(envelope.payload?.note ?? "User interrupted"));
-        this.send(ws, makeEnvelope("STATE_UPDATE", { state: "LISTENING", reason: "user_interrupt", spokenText: "Listening." }));
+        this.broadcast(makeEnvelope("STATE_UPDATE", { state: "LISTENING", reason: "user_interrupt", spokenText: "Listening." }));
         return;
       }
 
       if (envelope.type === "USER_TAKEOVER") {
         const toPkg = String(envelope.payload?.toPackage ?? "another app");
         const fg = this.getKv<ActiveTask | null>("foreground_task", null);
-        if (fg && !fg.awaitingApprovalId) {
-          if (!fg.targetPackage || toPkg !== fg.targetPackage) {
-            this.pauseForegroundTask(
-              ws,
-              "user_takeover",
-              `Looks like you switched away from "${fg.title}". I paused it safely — say "resume" if you want me to finish it, or tell me what's next.`,
-              "Paused that task since you switched apps."
-            );
-          }
+        if (fg && !fg.awaitingApprovalId && (!fg.targetPackage || toPkg !== fg.targetPackage)) {
+          this.pauseForegroundTask(
+            "user_takeover",
+            `Looks like you switched away from "${fg.title}". I paused it safely — say "resume" to finish it, or tell me what's next.`,
+            "Paused that task since you switched apps."
+          );
         }
         return;
       }
 
       if (envelope.type === "UI_TREE_DIFF") {
-        this.latestUiContext = String(envelope.payload?.screen ?? JSON.stringify(envelope.payload ?? {})).slice(0, 5_000);
+        const snap = parseScreenSnapshot(envelope.payload?.screenSnapshot) ?? {
+          packageName: String(envelope.payload?.packageName ?? ""),
+          hash: String(envelope.payload?.hash ?? ""),
+          capturedAt: Date.now(),
+          text: String(envelope.payload?.screen ?? JSON.stringify(envelope.payload ?? {})).slice(0, 5_000),
+        };
+        if (snap.text) this.saveLatestScreen(snap);
         return;
       }
 
@@ -669,21 +786,23 @@ export class VestaSessionDO extends DurableObject<Env> {
         if (!approved) {
           this.pendingScreenImage = null;
           this.setKv("foreground_task", null);
+          await this.clearDeadmanAlarm();
           this.logAudit("APPROVAL_DENIED", 2, step.title);
           const msg = `Cancelled before Tier-2 action: ${step.title}.`;
           this.pushHistory("vesta", "task", msg);
-          this.send(ws, makeEnvelope("TASK_COMPLETE", { taskId: task.taskId, verified: false, summary: msg, spokenText: "Cancelled.", totalMs: Date.now() - task.startedAt }));
-          await this.promoteNextOrIdle(ws, meta.supportsClosedLoop);
+          this.broadcast(makeEnvelope("TASK_COMPLETE", { taskId: task.taskId, verified: false, summary: msg, spokenText: "Cancelled.", totalMs: Date.now() - task.startedAt }));
+          await this.promoteNextOrIdle();
           return;
         }
 
         this.logAudit("APPROVAL_GRANTED", 2, step.title);
         this.setKv("foreground_task", task);
-        await this.executeOrDispatchStep(ws, task, step, true, meta.supportsClosedLoop);
+        await this.executeOrDispatchStep(task, step, true);
         return;
       }
 
       if (envelope.type === "ACTION_RESULT") {
+        this.sendDirect(ws, makeEnvelope("ACK", { status: "action_result_ok" }, envelope.id));
         const task = this.getKv<ActiveTask | null>("foreground_task", null);
         if (!task) return;
         const taskId = String(envelope.payload?.taskId ?? "");
@@ -693,17 +812,38 @@ export class VestaSessionDO extends DurableObject<Env> {
         const stepId = String(envelope.payload?.stepId ?? "");
         if (stepId && stepId !== step.stepId) return;
 
+        await this.clearDeadmanAlarm();
+
         const ok = Boolean(envelope.payload?.ok);
         const latencyMs = Number(envelope.payload?.latencyMs ?? 0);
         const detail = String(envelope.payload?.detail ?? "");
         const activePkg = String(envelope.payload?.activePackage ?? "");
         const img = typeof envelope.payload?.imageBase64 === "string" ? envelope.payload.imageBase64 : "";
 
+        const pigSnap = parseScreenSnapshot(envelope.payload?.screenSnapshot);
+        let screenChanged: boolean | null =
+          typeof envelope.payload?.screenChanged === "boolean" ? envelope.payload.screenChanged : null;
+
+        if (pigSnap) {
+          if (screenChanged === null && task.lastScreenHash && pigSnap.hash) {
+            screenChanged = pigSnap.hash !== task.lastScreenHash;
+          }
+          task.lastScreenHash = pigSnap.hash || task.lastScreenHash;
+          this.saveLatestScreen(pigSnap);
+        } else if (step.action === "read_screen" && ok && detail) {
+          this.saveLatestScreen({ packageName: activePkg, hash: String(detail.length), capturedAt: Date.now(), text: detail.slice(0, 5_000) });
+        }
+
+        if (SCREEN_MUTATION_ACTIONS.has(step.action) && screenChanged === false) {
+          task.stuckCount = (task.stuckCount ?? 0) + 1;
+        } else if (screenChanged === true || step.action === "open_app") {
+          task.stuckCount = 0;
+        }
+
         if (activePkg && activePkg !== "com.nectrra.vesta" && (step.action === "open_app" || !task.targetPackage)) {
           task.targetPackage = activePkg;
         }
-        if (step.action === "read_screen" && ok) this.latestUiContext = detail.slice(0, 5_000);
-        this.pendingScreenImage = step.action === "look_screen" && ok && img && img.length <= 450_000 ? img : null;
+        this.pendingScreenImage = step.action === "look_screen" && ok && img && img.length <= 350_000 ? img : null;
 
         if (ok && IDEMPOTENT_ACTIONS.has(step.action)) {
           const fp = actionFingerprint(step);
@@ -712,15 +852,24 @@ export class VestaSessionDO extends DurableObject<Env> {
           task.succeededFingerprints = fps.slice(-20);
         }
 
-        task.observations.push({ stepId: step.stepId, title: step.title, driver: step.driver, action: step.action, ok, latencyMs, detail: detail.slice(0, 5_000) });
+        task.observations.push({
+          stepId: step.stepId,
+          title: step.title,
+          driver: step.driver,
+          action: step.action,
+          ok,
+          latencyMs,
+          detail: detail.slice(0, 5_000),
+          screenChanged,
+        });
         task.pendingStep = null;
         task.stepCount += 1;
         task.lastActivityAt = Date.now();
         this.setKv("foreground_task", task);
 
-        this.send(ws, makeEnvelope("STEP_UPDATE", { taskId: task.taskId, stepId: step.stepId, phase: ok ? "VERIFIED" : "FAILED", title: step.title, driver: step.driver, riskTier: step.riskTier, latencyMs, detail: detail.slice(0, 360) }));
+        this.broadcast(makeEnvelope("STEP_UPDATE", { taskId: task.taskId, stepId: step.stepId, phase: ok ? "VERIFIED" : "FAILED", title: step.title, driver: step.driver, riskTier: step.riskTier, latencyMs, detail: detail.slice(0, 360) }));
 
-        await this.runLoopTick(ws, task, meta.supportsClosedLoop);
+        await this.runLoopTick(task);
         return;
       }
 
@@ -734,41 +883,58 @@ export class VestaSessionDO extends DurableObject<Env> {
           : null;
 
         if (this.isDuplicateUserCommand(envelope.id, command, Boolean(interruptedContext?.wasSpeaking))) {
+          this.sendDirect(ws, makeEnvelope("ACK", { status: "deduplicated" }, envelope.id));
           this.logAudit("DEDUP_DROPPED", 0, `Skipped duplicate: ${command.slice(0, 90)}`);
           return;
         }
+
+        this.sendDirect(ws, makeEnvelope("ACK", { status: "accepted" }, envelope.id));
+
+        const pigSnap = parseScreenSnapshot(envelope.payload?.screenSnapshot);
+        if (pigSnap) this.saveLatestScreen(pigSnap);
 
         const rawCandidates = envelope.payload?.candidates;
         const speechCandidates = Array.isArray(rawCandidates)
           ? rawCandidates.map((c) => String(c ?? "").trim()).filter(Boolean).slice(0, 3)
           : [];
-        this.expireStaleTaskIfNeeded(ws, false);
-        await this.handleUserInput(ws, command, meta.supportsClosedLoop, speechCandidates, interruptedContext);
+
+        this.intakeChain = this.intakeChain
+          .then(async () => {
+            this.expireStaleTaskIfNeeded(false);
+            await this.handleUserInput(command, speechCandidates, interruptedContext);
+          })
+          .catch((err) => {
+            if (isAbortLike(err)) return;
+            const msg = err instanceof Error ? err.message : String(err);
+            this.logAudit("INTAKE_GUARD", 1, msg);
+            this.broadcast(makeEnvelope("CHAT_REPLY", { text: `Hit a quick error (${msg.slice(0, 120)}). Connection is still live — please retry.`, spokenText: "Sorry, please repeat that.", spokenSummary: "Sorry, please repeat that.", mode: "ERROR_RECOVERED", provider: "error-guard", latencyMs: 0 }));
+            this.broadcast(makeEnvelope("STATE_UPDATE", { state: "IDLE" }));
+          });
+        await this.intakeChain;
       }
     } catch (err) {
       if (isAbortLike(err)) return;
       const msg = err instanceof Error ? err.message : String(err);
       this.logAudit("SOCKET_GUARD", 1, msg);
-      this.send(ws, makeEnvelope("CHAT_REPLY", { text: `Hit a temporary error (${msg.slice(0, 140)}). Connection is still live.`, spokenText: "Sorry, hit a quick snag. Please try again.", spokenSummary: "Sorry, hit a quick snag.", mode: "ERROR_RECOVERED", provider: "error-guard", latencyMs: 0 }));
-      this.send(ws, makeEnvelope("STATE_UPDATE", { state: "IDLE" }));
+      this.broadcast(makeEnvelope("CHAT_REPLY", { text: `Hit a temporary error (${msg.slice(0, 140)}). Connection is still live.`, spokenText: "Sorry, hit a quick snag. Please try again.", spokenSummary: "Sorry, hit a quick snag.", mode: "ERROR_RECOVERED", provider: "error-guard", latencyMs: 0 }));
+      this.broadcast(makeEnvelope("STATE_UPDATE", { state: "IDLE" }));
     }
   }
 
-  private cancelAll(ws: WebSocket, reason: string): void {
+  private cancelAll(reason: string): void {
     this.activeAbort?.abort("kill_switch");
     this.activeAbort = null;
-    this.arbiterAbort?.abort("kill_switch");
-    this.arbiterAbort = null;
     for (const ac of this.parallelAborts.values()) ac.abort("kill_switch");
     this.parallelAborts.clear();
     this.parallelTasks.clear();
     this.pendingScreenImage = null;
+    void this.clearDeadmanAlarm();
     this.setKv("foreground_task", null);
     this.setKv("task_queue", []);
     this.setKv("paused_tasks", []);
     this.logAudit("KILL_SWITCH", 1, reason);
-    this.emitQueueUpdate(ws);
-    this.send(ws, makeEnvelope("STATE_UPDATE", { state: "STOPPED", reason: "kill_switch", spokenText: "Stopped." }));
+    this.emitQueueUpdate();
+    this.broadcast(makeEnvelope("STATE_UPDATE", { state: "STOPPED", reason: "kill_switch", spokenText: "Stopped." }));
   }
 
   private makeActiveTask(taskId: string, title: string, command: string, prePlanHint = ""): ActiveTask {
@@ -781,6 +947,8 @@ export class VestaSessionDO extends DurableObject<Env> {
       stepCount: 0,
       targetPackage: "",
       lastActivityAt: now,
+      lastScreenHash: "",
+      stuckCount: 0,
       pendingStep: null,
       awaitingApprovalId: null,
       succeededFingerprints: [],
@@ -790,16 +958,10 @@ export class VestaSessionDO extends DurableObject<Env> {
   }
 
   private async handleUserInput(
-    ws: WebSocket,
     input: string,
-    supportsClosedLoop: boolean,
     speechCandidates: string[] = [],
     interruptedContext: InterruptedContext | null = null
   ): Promise<void> {
-    this.arbiterAbort?.abort("newer_input");
-    const arbiterAbort = new AbortController();
-    this.arbiterAbort = arbiterAbort;
-
     const summary = this.buildSummary();
     const history = this.getKv<ChatTurn[]>("history", []);
     const memories = this.getMemories();
@@ -812,42 +974,39 @@ export class VestaSessionDO extends DurableObject<Env> {
       memories,
       playbooks,
       this.env,
-      arbiterAbort.signal,
+      undefined,
       speechCandidates,
       interruptedContext
     );
-    if (arbiterAbort.signal.aborted) return;
 
-    this.logAudit("ARBITER", 0, `[${decision.mode}/${decision.provider}] ${interruptedContext?.wasSpeaking ? "(BARGE-IN) " : ""}${input.slice(0, 80)}`);
+    this.logAudit("ARBITER", 0, `[${decision.mode}/${decision.provider}:${decision.latencyMs}ms] ${interruptedContext?.wasSpeaking ? "(BARGE-IN) " : ""}${input.slice(0, 70)}`);
 
     if (decision.mode === "CANCEL_ALL") {
-      this.cancelAll(ws, "User requested cancel all.");
-      this.send(ws, makeEnvelope("CHAT_REPLY", { text: "Stopped all active and queued tasks.", spokenText: "Stopped.", spokenSummary: "Stopped.", mode: "CANCEL_ALL", latencyMs: decision.latencyMs, provider: decision.provider }));
+      this.cancelAll("User requested cancel all.");
+      this.broadcast(makeEnvelope("CHAT_REPLY", { text: "Stopped all active and queued tasks.", spokenText: "Stopped.", spokenSummary: "Stopped.", mode: "CANCEL_ALL", latencyMs: decision.latencyMs, provider: decision.provider }));
       return;
     }
 
     if (decision.mode === "REMEMBER_OR_CORRECT") {
       if (decision.memoryItem) this.saveMemory(decision.memoryItem);
       if (decision.playbookItem) this.savePlaybook(decision.playbookItem);
-      const reply = decision.reply || "Got it — I've saved that so I remember it next time.";
+      const reply = decision.reply || "Got it — saved so I remember it next time.";
       const spoken = decision.spokenText || "Saved to memory.";
       this.pushHistory("user", "chat", input);
       this.pushHistory("vesta", "chat", reply);
-      this.send(ws, makeEnvelope("CHAT_REPLY", { text: reply, spokenText: spoken, spokenSummary: spoken, mode: "REMEMBER_OR_CORRECT", latencyMs: decision.latencyMs, provider: decision.provider }));
+      this.broadcast(makeEnvelope("CHAT_REPLY", { text: reply, spokenText: spoken, spokenSummary: spoken, mode: "REMEMBER_OR_CORRECT", latencyMs: decision.latencyMs, provider: decision.provider }));
       return;
     }
 
     if (decision.mode === "CHAT_ONLY" || decision.mode === "CHAT_PARALLEL") {
       this.pushHistory("user", "chat", input);
       try {
-        const chatRes = await chatWithFailover(input, summary, history, memories, this.env, arbiterAbort.signal, speechCandidates, interruptedContext);
-        if (arbiterAbort.signal.aborted) return;
+        const chatRes = await chatWithFailover(input, summary, history, memories, this.env, undefined, speechCandidates, interruptedContext);
         this.pushHistory("vesta", "chat", chatRes.reply);
-        this.send(ws, makeEnvelope("CHAT_REPLY", { text: chatRes.reply, spokenText: chatRes.spokenText, spokenSummary: chatRes.spokenSummary, mode: decision.mode, runningParallelWithTask: decision.mode === "CHAT_PARALLEL", provider: chatRes.provider, model: chatRes.model, tier: chatRes.tier, latencyMs: chatRes.latencyMs }));
+        this.broadcast(makeEnvelope("CHAT_REPLY", { text: chatRes.reply, spokenText: chatRes.spokenText, spokenSummary: chatRes.spokenSummary, mode: decision.mode, runningParallelWithTask: decision.mode === "CHAT_PARALLEL", provider: chatRes.provider, model: chatRes.model, tier: chatRes.tier, latencyMs: chatRes.latencyMs }));
       } catch (err) {
-        if (isAbortLike(err) || arbiterAbort.signal.aborted) return;
         const msg = err instanceof Error ? err.message : String(err);
-        this.send(ws, makeEnvelope("CHAT_REPLY", { text: `All AI pools are momentarily busy (${msg.slice(0, 100)}). Please ask again in a few seconds.`, spokenText: "AI pools are busy — try again in a second.", spokenSummary: "AI pools are busy.", mode: decision.mode, provider: "error-guard", latencyMs: 0 }));
+        this.broadcast(makeEnvelope("CHAT_REPLY", { text: `All AI pools are momentarily busy (${msg.slice(0, 100)}). Please ask again in a few seconds.`, spokenText: "AI pools are busy — try again in a second.", spokenSummary: "AI pools are busy.", mode: decision.mode, provider: "error-guard", latencyMs: 0 }));
       }
       return;
     }
@@ -857,8 +1016,8 @@ export class VestaSessionDO extends DurableObject<Env> {
       this.pushHistory("user", "task", input);
       const reply = decision.reply || `Running "${pTask.title}" in parallel while your screen task continues.`;
       const spoken = decision.spokenText || "Running that in parallel.";
-      this.send(ws, makeEnvelope("CHAT_REPLY", { text: reply, spokenText: spoken, spokenSummary: spoken, mode: "RUN_PARALLEL", provider: decision.provider, latencyMs: decision.latencyMs }));
-      void this.runParallelServerTask(ws, pTask, decision.parallelTool);
+      this.broadcast(makeEnvelope("CHAT_REPLY", { text: reply, spokenText: spoken, spokenSummary: spoken, mode: "RUN_PARALLEL", provider: decision.provider, latencyMs: decision.latencyMs }));
+      this.ctx.waitUntil(this.runParallelServerTask(pTask, decision.parallelTool));
       return;
     }
 
@@ -873,12 +1032,12 @@ export class VestaSessionDO extends DurableObject<Env> {
       queue.push(qTask);
       this.setKv("task_queue", queue);
       this.pushHistory("user", "task", input);
-      const reply = decision.reply || `Finishing your current task first — I'm pre-planning "${qTask.title}" and will run it right after.`;
+      const reply = decision.reply || `Finishing your current task first — queued "${qTask.title}" right after.`;
       const spoken = decision.spokenText || "Queued behind current task.";
       this.pushHistory("vesta", "chat", reply);
-      this.emitQueueUpdate(ws);
-      this.send(ws, makeEnvelope("CHAT_REPLY", { text: reply, spokenText: spoken, spokenSummary: spoken, mode: "QUEUE_AFTER_A", provider: decision.provider, latencyMs: decision.latencyMs }));
-      void this.prePlanQueuedTask(ws, qTask.taskId, input);
+      this.emitQueueUpdate();
+      this.broadcast(makeEnvelope("CHAT_REPLY", { text: reply, spokenText: spoken, spokenSummary: spoken, mode: "QUEUE_AFTER_A", provider: decision.provider, latencyMs: decision.latencyMs }));
+      this.ctx.waitUntil(this.prePlanQueuedTask(qTask.taskId, input));
       return;
     }
 
@@ -887,6 +1046,7 @@ export class VestaSessionDO extends DurableObject<Env> {
       if (fg) {
         this.activeAbort?.abort("preempted");
         this.activeAbort = null;
+        await this.clearDeadmanAlarm();
         fg.pendingStep = null;
         fg.awaitingApprovalId = null;
         const paused = this.getKv<ActiveTask[]>("paused_tasks", []);
@@ -897,11 +1057,11 @@ export class VestaSessionDO extends DurableObject<Env> {
       const newTask = this.makeActiveTask(crypto.randomUUID(), decision.taskTitle || input.slice(0, 44), input);
       this.setKv("foreground_task", newTask);
       this.pushHistory("user", "task", input);
-      this.emitQueueUpdate(ws);
+      this.emitQueueUpdate();
       const reply = decision.reply || `Paused previous task. Handling "${newTask.title}" now.`;
       const spoken = decision.spokenText || "Switching to urgent task.";
-      this.send(ws, makeEnvelope("CHAT_REPLY", { text: reply, spokenText: spoken, spokenSummary: spoken, mode: "PREEMPT_PAUSE_A", latencyMs: decision.latencyMs }));
-      await this.runLoopTick(ws, newTask, supportsClosedLoop);
+      this.broadcast(makeEnvelope("CHAT_REPLY", { text: reply, spokenText: spoken, spokenSummary: spoken, mode: "PREEMPT_PAUSE_A", latencyMs: decision.latencyMs }));
+      await this.runLoopTick(newTask);
       return;
     }
 
@@ -910,15 +1070,17 @@ export class VestaSessionDO extends DurableObject<Env> {
       if (fg) {
         this.activeAbort?.abort("modified");
         this.activeAbort = null;
+        await this.clearDeadmanAlarm();
         fg.command = `${fg.command} (UPDATED INSTRUCTION: ${input})`;
         fg.pendingStep = null;
+        fg.stuckCount = 0;
         fg.lastActivityAt = Date.now();
         this.setKv("foreground_task", fg);
         this.pushHistory("user", "task", input);
         const reply = decision.reply || "Updated the active task.";
         const spoken = decision.spokenText || "Adjusting current task.";
-        this.send(ws, makeEnvelope("CHAT_REPLY", { text: reply, spokenText: spoken, spokenSummary: spoken, mode: "MODIFY_ACTIVE", latencyMs: decision.latencyMs }));
-        await this.runLoopTick(ws, fg, supportsClosedLoop);
+        this.broadcast(makeEnvelope("CHAT_REPLY", { text: reply, spokenText: spoken, spokenSummary: spoken, mode: "MODIFY_ACTIVE", latencyMs: decision.latencyMs }));
+        await this.runLoopTick(fg);
         return;
       }
     }
@@ -929,11 +1091,12 @@ export class VestaSessionDO extends DurableObject<Env> {
       this.setKv("paused_tasks", paused);
       if (restored) {
         restored.lastActivityAt = Date.now();
+        restored.stuckCount = 0;
         restored.succeededFingerprints = restored.succeededFingerprints ?? [];
         this.setKv("foreground_task", restored);
-        this.emitQueueUpdate(ws);
-        this.send(ws, makeEnvelope("CHAT_REPLY", { text: `Resuming "${restored.title}".`, spokenText: "Resuming task.", spokenSummary: "Resuming task.", mode: "RESUME_PAUSED", latencyMs: decision.latencyMs }));
-        await this.runLoopTick(ws, restored, supportsClosedLoop);
+        this.emitQueueUpdate();
+        this.broadcast(makeEnvelope("CHAT_REPLY", { text: `Resuming "${restored.title}".`, spokenText: "Resuming task.", spokenSummary: "Resuming task.", mode: "RESUME_PAUSED", latencyMs: decision.latencyMs }));
+        await this.runLoopTick(restored);
         return;
       }
     }
@@ -941,11 +1104,11 @@ export class VestaSessionDO extends DurableObject<Env> {
     const task = this.makeActiveTask(crypto.randomUUID(), decision.taskTitle || input.slice(0, 44), input);
     this.setKv("foreground_task", task);
     this.pushHistory("user", "task", input);
-    this.emitQueueUpdate(ws);
-    await this.runLoopTick(ws, task, supportsClosedLoop);
+    this.emitQueueUpdate();
+    await this.runLoopTick(task);
   }
 
-  private async prePlanQueuedTask(ws: WebSocket, taskId: string, command: string): Promise<void> {
+  private async prePlanQueuedTask(taskId: string, command: string): Promise<void> {
     try {
       const hint = await prePlanTaskWithFailover(command, this.getPlaybooks(), this.getMemories(), this.env);
       if (!hint) return;
@@ -955,21 +1118,20 @@ export class VestaSessionDO extends DurableObject<Env> {
       target.prePlanHint = hint;
       target.prePlanReady = true;
       this.setKv("task_queue", queue);
-      this.emitQueueUpdate(ws);
+      this.emitQueueUpdate();
     } catch {
       // Non-fatal
     }
   }
 
   private async runParallelServerTask(
-    ws: WebSocket,
     pTask: ParallelTask,
     tool: NonNullable<Awaited<ReturnType<typeof arbitrateInputWithFailover>>["parallelTool"]>
   ): Promise<void> {
     const ac = new AbortController();
     this.parallelTasks.set(pTask.taskId, pTask);
     this.parallelAborts.set(pTask.taskId, ac);
-    this.emitQueueUpdate(ws);
+    this.emitQueueUpdate();
 
     try {
       const res =
@@ -990,51 +1152,53 @@ export class VestaSessionDO extends DurableObject<Env> {
       );
       if (ac.signal.aborted) return;
       this.pushHistory("vesta", "task", summaryChat.reply);
-      this.send(ws, makeEnvelope("CHAT_REPLY", { text: `${pTask.title}\n\n${summaryChat.reply}`, spokenText: `Finished ${pTask.title}. ${summaryChat.spokenText}`.slice(0, 2200), spokenSummary: `Finished ${pTask.title}. ${summaryChat.spokenSummary}`.slice(0, 240), mode: "RUN_PARALLEL_RESULT", latencyMs: Date.now() - pTask.startedAt, provider: summaryChat.provider }));
+      this.broadcast(makeEnvelope("CHAT_REPLY", { text: `${pTask.title}\n\n${summaryChat.reply}`, spokenText: `Finished ${pTask.title}. ${summaryChat.spokenText}`.slice(0, 2200), spokenSummary: `Finished ${pTask.title}. ${summaryChat.spokenSummary}`.slice(0, 240), mode: "RUN_PARALLEL_RESULT", latencyMs: Date.now() - pTask.startedAt, provider: summaryChat.provider }));
     } catch (err) {
       if (!isAbortLike(err) && !ac.signal.aborted) {
-        this.send(ws, makeEnvelope("CHAT_REPLY", { text: `Parallel task "${pTask.title}" failed: ${err instanceof Error ? err.message : String(err)}`, spokenText: "Parallel task failed.", spokenSummary: "Parallel task failed.", mode: "RUN_PARALLEL_RESULT" }));
+        this.broadcast(makeEnvelope("CHAT_REPLY", { text: `Parallel task "${pTask.title}" failed: ${err instanceof Error ? err.message : String(err)}`, spokenText: "Parallel task failed.", spokenSummary: "Parallel task failed.", mode: "RUN_PARALLEL_RESULT" }));
       }
     } finally {
       this.parallelTasks.delete(pTask.taskId);
       this.parallelAborts.delete(pTask.taskId);
-      this.emitQueueUpdate(ws);
+      this.emitQueueUpdate();
     }
   }
 
-  private async promoteNextOrIdle(ws: WebSocket, supportsClosedLoop: boolean): Promise<void> {
+  private async promoteNextOrIdle(): Promise<void> {
     try {
+      await this.clearDeadmanAlarm();
       const queue = this.getKv<QueuedTask[]>("task_queue", []);
       const next = queue.shift();
       if (next) {
         this.setKv("task_queue", queue);
         const active = this.makeActiveTask(next.taskId, next.title, next.command, next.prePlanHint);
         this.setKv("foreground_task", active);
-        this.emitQueueUpdate(ws);
-        this.send(ws, makeEnvelope("CHAT_REPLY", { text: `Starting queued task now: "${next.title}".`, spokenText: `Now starting ${next.title}.`, spokenSummary: `Now starting ${next.title}.`, mode: "QUEUE_PROMOTED" }));
-        await this.runLoopTick(ws, active, supportsClosedLoop);
+        this.emitQueueUpdate();
+        this.broadcast(makeEnvelope("CHAT_REPLY", { text: `Starting queued task now: "${next.title}".`, spokenText: `Now starting ${next.title}.`, spokenSummary: `Now starting ${next.title}.`, mode: "QUEUE_PROMOTED" }));
+        await this.runLoopTick(active);
         return;
       }
 
       const paused = this.getKv<ActiveTask[]>("paused_tasks", []);
-      this.emitQueueUpdate(ws);
+      this.emitQueueUpdate();
       if (paused.length > 0) {
-        this.send(ws, makeEnvelope("CHAT_REPLY", { text: `You still have "${paused[paused.length - 1].title}" paused. Say "resume" whenever you want me to finish it.`, spokenText: "Say resume to finish your paused task.", spokenSummary: "Say resume to finish your paused task.", mode: "PAUSED_REMINDER" }));
+        this.broadcast(makeEnvelope("CHAT_REPLY", { text: `You still have "${paused[paused.length - 1].title}" paused. Say "resume" whenever you want me to finish it.`, spokenText: "Say resume to finish your paused task.", spokenSummary: "Say resume to finish your paused task.", mode: "PAUSED_REMINDER" }));
       }
-      this.send(ws, makeEnvelope("STATE_UPDATE", { state: "IDLE" }));
+      this.broadcast(makeEnvelope("STATE_UPDATE", { state: "IDLE" }));
     } catch {
-      this.send(ws, makeEnvelope("STATE_UPDATE", { state: "IDLE" }));
+      this.broadcast(makeEnvelope("STATE_UPDATE", { state: "IDLE" }));
     }
   }
 
-  private async runLoopTick(ws: WebSocket, task: ActiveTask, supportsClosedLoop: boolean): Promise<void> {
+  private async runLoopTick(task: ActiveTask): Promise<void> {
     if (task.stepCount >= MAX_STEPS) {
       this.pendingScreenImage = null;
       this.setKv("foreground_task", null);
+      await this.clearDeadmanAlarm();
       const msg = "Reached the 16-step safety limit. Tell me if you want me to continue.";
       this.pushHistory("vesta", "task", msg);
-      this.send(ws, makeEnvelope("TASK_COMPLETE", { taskId: task.taskId, verified: false, summary: msg, spokenText: "Paused at step limit.", totalMs: Date.now() - task.startedAt }));
-      await this.promoteNextOrIdle(ws, supportsClosedLoop);
+      this.broadcast(makeEnvelope("TASK_COMPLETE", { taskId: task.taskId, verified: false, summary: msg, spokenText: "Paused at step limit.", totalMs: Date.now() - task.startedAt }));
+      await this.promoteNextOrIdle();
       return;
     }
 
@@ -1042,7 +1206,7 @@ export class VestaSessionDO extends DurableObject<Env> {
     this.activeAbort = abort;
     task.lastActivityAt = Date.now();
     this.setKv("foreground_task", task);
-    this.send(ws, makeEnvelope("STATE_UPDATE", { state: "PLANNING", taskId: task.taskId }));
+    this.broadcast(makeEnvelope("STATE_UPDATE", { state: "PLANNING", taskId: task.taskId }));
 
     const imageForTurn = this.pendingScreenImage;
     this.pendingScreenImage = null;
@@ -1052,8 +1216,9 @@ export class VestaSessionDO extends DurableObject<Env> {
         task.command,
         this.getKv<ChatTurn[]>("history", []),
         task.observations,
-        this.latestUiContext,
+        this.getLatestScreen(),
         task.stepCount,
+        task.stuckCount ?? 0,
         this.getMemories(),
         this.getPlaybooks(),
         task.prePlanHint,
@@ -1063,39 +1228,35 @@ export class VestaSessionDO extends DurableObject<Env> {
       );
       if (abort.signal.aborted) return;
 
-      this.logAudit("DECISION", 0, `[${decision.tier}/${decision.provider}:${decision.model}] ${decision.status}: ${decision.spokenText}`);
+      this.logAudit("DECISION", 0, `[${decision.tier}/${decision.provider}:${decision.latencyMs}ms] ${decision.status}: ${decision.spokenText.slice(0, 80)}`);
 
       if (decision.status === "done" || decision.status === "ask_user" || !decision.nextStep) {
         this.setKv("foreground_task", null);
+        await this.clearDeadmanAlarm();
         this.pushHistory("vesta", "task", decision.finalAnswer);
         const allOk = task.observations.length === 0 || task.observations.every((o) => o.ok);
-        this.send(ws, makeEnvelope("STEP_UPDATE", { taskId: task.taskId, stepId: `final_${task.stepCount}`, phase: "VERIFIED", title: decision.status === "ask_user" ? "Need your input" : "Completed", tier: decision.tier, provider: decision.provider, model: decision.model, latencyMs: decision.latencyMs, spokenText: decision.spokenText, detail: decision.finalAnswer }));
-        this.send(ws, makeEnvelope("TASK_COMPLETE", { taskId: task.taskId, verified: decision.status === "done" && allOk, summary: decision.finalAnswer, spokenText: decision.spokenText, totalMs: Date.now() - task.startedAt }));
-        await this.promoteNextOrIdle(ws, supportsClosedLoop);
+        this.broadcast(makeEnvelope("STEP_UPDATE", { taskId: task.taskId, stepId: `final_${task.stepCount}`, phase: "VERIFIED", title: decision.status === "ask_user" ? "Need your input" : "Completed", tier: decision.tier, provider: decision.provider, model: decision.model, latencyMs: decision.latencyMs, spokenText: decision.spokenText, detail: decision.finalAnswer }));
+        this.broadcast(makeEnvelope("TASK_COMPLETE", { taskId: task.taskId, verified: decision.status === "done" && allOk, summary: decision.finalAnswer, spokenText: decision.spokenText, totalMs: Date.now() - task.startedAt }));
+        await this.promoteNextOrIdle();
         return;
       }
 
-      this.send(ws, makeEnvelope("STEP_UPDATE", { taskId: task.taskId, stepId: decision.nextStep.stepId, phase: "PLAN", title: decision.nextStep.title, driver: decision.nextStep.driver, tier: decision.tier, provider: decision.provider, model: decision.model, latencyMs: decision.latencyMs, spokenText: decision.spokenText, detail: decision.spokenText }));
+      this.broadcast(makeEnvelope("STEP_UPDATE", { taskId: task.taskId, stepId: decision.nextStep.stepId, phase: "PLAN", title: decision.nextStep.title, driver: decision.nextStep.driver, tier: decision.tier, provider: decision.provider, model: decision.model, latencyMs: decision.latencyMs, spokenText: decision.spokenText, detail: decision.spokenText }));
 
-      await this.executeOrDispatchStep(ws, task, decision.nextStep, false, supportsClosedLoop);
+      await this.executeOrDispatchStep(task, decision.nextStep, false);
     } catch (err) {
       if (isAbortLike(err) || abort.signal.aborted) return;
       this.setKv("foreground_task", null);
-      this.send(ws, makeEnvelope("STATE_UPDATE", { state: "ERROR", taskId: task.taskId }));
-      this.send(ws, makeEnvelope("ERROR", { code: "LOOP_FAILED", message: err instanceof Error ? err.message : String(err) }));
-      await this.promoteNextOrIdle(ws, supportsClosedLoop);
+      await this.clearDeadmanAlarm();
+      this.broadcast(makeEnvelope("STATE_UPDATE", { state: "ERROR", taskId: task.taskId }));
+      this.broadcast(makeEnvelope("ERROR", { code: "LOOP_FAILED", message: err instanceof Error ? err.message : String(err) }));
+      await this.promoteNextOrIdle();
     } finally {
       if (this.activeAbort === abort) this.activeAbort = null;
     }
   }
 
-  private async executeOrDispatchStep(
-    ws: WebSocket,
-    task: ActiveTask,
-    step: PlannedStep,
-    approved: boolean,
-    supportsClosedLoop: boolean
-  ): Promise<void> {
+  private async executeOrDispatchStep(task: ActiveTask, step: PlannedStep, approved: boolean): Promise<void> {
     const fp = actionFingerprint(step);
     const fps = task.succeededFingerprints ?? [];
     if (IDEMPOTENT_ACTIONS.has(step.action) && fps.includes(fp)) {
@@ -1105,7 +1266,7 @@ export class VestaSessionDO extends DurableObject<Env> {
       task.pendingStep = null;
       task.lastActivityAt = Date.now();
       this.setKv("foreground_task", task);
-      await this.runLoopTick(ws, task, supportsClosedLoop);
+      await this.runLoopTick(task);
       return;
     }
 
@@ -1114,16 +1275,17 @@ export class VestaSessionDO extends DurableObject<Env> {
     this.setKv("foreground_task", task);
 
     if (step.riskTier === 2 && !approved) {
+      await this.clearDeadmanAlarm();
       const approvalId = crypto.randomUUID();
       task.awaitingApprovalId = approvalId;
       this.setKv("foreground_task", task);
-      this.send(ws, makeEnvelope("STATE_UPDATE", { state: "AWAITING_APPROVAL", taskId: task.taskId, spokenText: `Approval needed: ${step.title}` }));
-      this.send(ws, makeEnvelope("APPROVAL_REQUIRED", { approvalId, taskId: task.taskId, stepId: step.stepId, riskTier: 2, title: step.title, action: step.action, params: step.params, reason: "Consequential action requires your biometric confirmation." }));
+      this.broadcast(makeEnvelope("STATE_UPDATE", { state: "AWAITING_APPROVAL", taskId: task.taskId, spokenText: `Approval needed: ${step.title}` }));
+      this.broadcast(makeEnvelope("APPROVAL_REQUIRED", { approvalId, taskId: task.taskId, stepId: step.stepId, riskTier: 2, title: step.title, action: step.action, params: step.params, reason: "Consequential action requires your biometric confirmation." }));
       return;
     }
 
     if (step.driver === "web" || step.driver === "github") {
-      this.send(ws, makeEnvelope("STATE_UPDATE", { state: "ACTING", taskId: task.taskId }));
+      this.broadcast(makeEnvelope("STATE_UPDATE", { state: "ACTING", taskId: task.taskId }));
       const t0 = Date.now();
       let res: { ok: boolean; detail: string };
       try {
@@ -1142,29 +1304,35 @@ export class VestaSessionDO extends DurableObject<Env> {
       task.stepCount += 1;
       task.lastActivityAt = Date.now();
       this.setKv("foreground_task", task);
-      this.send(ws, makeEnvelope("STEP_UPDATE", { taskId: task.taskId, stepId: step.stepId, phase: res.ok ? "VERIFIED" : "FAILED", title: step.title, driver: step.driver, latencyMs, detail: res.detail.slice(0, 360) }));
-      await this.runLoopTick(ws, task, supportsClosedLoop);
+      this.broadcast(makeEnvelope("STEP_UPDATE", { taskId: task.taskId, stepId: step.stepId, phase: res.ok ? "VERIFIED" : "FAILED", title: step.title, driver: step.driver, latencyMs, detail: res.detail.slice(0, 360) }));
+      await this.runLoopTick(task);
       return;
     }
 
-    if (!supportsClosedLoop) {
+    if (!this.hasClosedLoopClient()) {
       this.setKv("foreground_task", null);
-      this.send(ws, makeEnvelope("TASK_COMPLETE", { taskId: task.taskId, verified: false, summary: "Update VESTA Android app to v0.9 to run this action.", totalMs: Date.now() - task.startedAt }));
-      await this.promoteNextOrIdle(ws, false);
+      await this.clearDeadmanAlarm();
+      this.broadcast(makeEnvelope("TASK_COMPLETE", { taskId: task.taskId, verified: false, summary: "No active Android client connected. Reconnect VESTA app and say resume.", totalMs: Date.now() - task.startedAt }));
+      await this.promoteNextOrIdle();
       return;
     }
 
-    this.send(ws, makeEnvelope("STATE_UPDATE", { state: "ACTING", taskId: task.taskId }));
-    this.send(ws, makeEnvelope("ACTION_REQUEST", { taskId: task.taskId, stepId: step.stepId, driver: step.driver, action: step.action, params: step.params, riskTier: step.riskTier, verifyHint: step.verifyHint }));
+    this.broadcast(makeEnvelope("STATE_UPDATE", { state: "ACTING", taskId: task.taskId }));
+    this.broadcast(makeEnvelope("ACTION_REQUEST", { taskId: task.taskId, stepId: step.stepId, driver: step.driver, action: step.action, params: step.params, riskTier: step.riskTier, verifyHint: step.verifyHint }));
+    await this.armDeadmanAlarm();
   }
 
   async webSocketClose(): Promise<void> {
-    this.activeAbort?.abort("ws_closed");
-    this.arbiterAbort?.abort("ws_closed");
-    for (const ac of this.parallelAborts.values()) ac.abort("ws_closed");
-    this.parallelAborts.clear();
-    this.parallelTasks.clear();
-    this.pendingScreenImage = null;
+    let remaining = 0;
+    for (const sock of this.ctx.getWebSockets()) {
+      const meta = sock.deserializeAttachment() as SocketMeta | null;
+      if (meta?.authenticated) remaining += 1;
+    }
+    if (remaining === 0) {
+      this.activeAbort?.abort("ws_closed");
+      this.activeAbort = null;
+      this.pendingScreenImage = null;
+    }
   }
 }
 
@@ -1176,19 +1344,16 @@ export default {
       return Response.json({
         ok: true,
         service: "vesta-core-edge",
-        version: "0.9.0",
+        version: "1.0.0",
         features: [
+          "hedged-dual-vendor-race",
+          "ack-and-state-sync",
+          "fifo-command-intake",
+          "deadman-alarm-watchdog",
+          "sqlite-screen-state-ttl",
+          "piggybacked-screen-snapshots",
+          "stuck-loop-detector",
           "vesta-pure-live-barge-in",
-          "memory-playbook-manager",
-          "set-of-marks-vision",
-          "settle-detection",
-          "idempotency-dedup",
-          "action-fingerprint-guard",
-          "deep-os-tools",
-          "persistent-spine",
-          "dual-lane-chat",
-          "multitask-queue",
-          "full-spoken-answers",
         ],
         providers: providers.length ? providers : ["local-reflex"],
         githubTokenConfigured: Boolean(env.GITHUB_TOKEN),
@@ -1200,6 +1365,6 @@ export default {
       const sessionKey = url.searchParams.get("session") || "primary";
       return env.VESTA_SESSION.get(env.VESTA_SESSION.idFromName(sessionKey)).fetch(request);
     }
-    return new Response("VESTA | NECTRRA Edge Orchestrator v0.9", { status: 200 });
+    return new Response("VESTA | NECTRRA Edge Orchestrator v1.0", { status: 200 });
   },
 } satisfies ExportedHandler<Env>;

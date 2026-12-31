@@ -40,6 +40,7 @@ interface ActiveTask {
   pendingStep: PlannedStep | null;
   awaitingApprovalId: string | null;
   succeededFingerprints: string[];
+  failedFingerprints: string[];
   observations: StepObservation[];
   startedAt: number;
 }
@@ -105,6 +106,14 @@ const SCREEN_MUTATION_ACTIONS = new Set([
   "scroll",
   "type_text",
   "global_action",
+]);
+
+const ALLOW_RETRY_AFTER_FAIL = new Set([
+  "read_screen",
+  "wait_ms",
+  "look_screen",
+  "media_control",
+  "scroll",
 ]);
 
 function normalizeCommand(cmd: string): string {
@@ -216,7 +225,7 @@ async function runEdgeWebSearch(query: string, tavilyKey?: string): Promise<{ ok
 
   try {
     const res = await fetch(`https://html.duckduckgo.com/html/?q=${encodeURIComponent(q)}`, {
-      headers: { "User-Agent": "Mozilla/5.0 (Linux; Android 15) VESTA-NECTRRA/1.0" },
+      headers: { "User-Agent": "Mozilla/5.0 (Linux; Android 15) VESTA-NECTRRA/1.0.1" },
     });
     if (res.ok) {
       const html = await res.text();
@@ -238,7 +247,7 @@ async function runEdgeWebSearch(query: string, tavilyKey?: string): Promise<{ ok
   try {
     const res = await fetch(
       `https://en.wikipedia.org/w/api.php?action=opensearch&search=${encodeURIComponent(q)}&limit=5&namespace=0&format=json`,
-      { headers: { "User-Agent": "VESTA-NECTRRA/1.0" } }
+      { headers: { "User-Agent": "VESTA-NECTRRA/1.0.1" } }
     );
     if (res.ok) {
       const data = (await res.json()) as [string, string[], string[], string[]];
@@ -256,7 +265,7 @@ async function runEdgeWebFetch(urlStr: string): Promise<{ ok: boolean; detail: s
   if (!isSafePublicUrl(urlStr)) return { ok: false, detail: "Blocked non-public or invalid URL." };
   const res = await fetch(urlStr, {
     redirect: "manual",
-    headers: { "User-Agent": "VESTA-NECTRRA/1.0 (+personal-agent)" },
+    headers: { "User-Agent": "VESTA-NECTRRA/1.0.1 (+personal-agent)" },
   });
   const target =
     res.status >= 300 && res.status < 400 && res.headers.get("location")
@@ -264,7 +273,7 @@ async function runEdgeWebFetch(urlStr: string): Promise<{ ok: boolean; detail: s
       : null;
   const finalRes =
     target && isSafePublicUrl(target)
-      ? await fetch(target, { redirect: "manual", headers: { "User-Agent": "VESTA-NECTRRA/1.0 (+personal-agent)" } })
+      ? await fetch(target, { redirect: "manual", headers: { "User-Agent": "VESTA-NECTRRA/1.0.1 (+personal-agent)" } })
       : res;
   const clean = (await finalRes.text())
     .replace(/<script[\s\S]*?<\/script>/gi, " ")
@@ -286,7 +295,7 @@ async function runEdgeGitHubApi(params: Record<string, unknown>, token?: string)
   }
   const headers: Record<string, string> = {
     Accept: "application/vnd.github+json",
-    "User-Agent": "VESTA-NECTRRA/1.0",
+    "User-Agent": "VESTA-NECTRRA/1.0.1",
     "X-GitHub-Api-Version": "2022-11-28",
   };
   if (token) headers.Authorization = `Bearer ${token}`;
@@ -396,7 +405,7 @@ export class VestaSessionDO extends DurableObject<Env> {
     try {
       await this.ctx.storage.setAlarm(Date.now() + ACTION_DEADMAN_MS);
     } catch {
-      // Ignore alarm scheduling edge case
+      // Ignore
     }
   }
 
@@ -686,7 +695,7 @@ export class VestaSessionDO extends DurableObject<Env> {
           ws,
           makeEnvelope("READY", {
             server: "vesta-core-edge",
-            version: "1.0.0",
+            version: "1.0.1",
             activeTier: providers.length ? "T1" : "T0",
             providers: providers.length ? providers : ["local-reflex"],
             memoryCount: this.getMemories().length,
@@ -834,19 +843,28 @@ export class VestaSessionDO extends DurableObject<Env> {
           this.saveLatestScreen({ packageName: activePkg, hash: String(detail.length), capturedAt: Date.now(), text: detail.slice(0, 5_000) });
         }
 
-        if (SCREEN_MUTATION_ACTIONS.has(step.action) && screenChanged === false) {
+        const fp = actionFingerprint(step);
+        if (!ok) {
           task.stuckCount = (task.stuckCount ?? 0) + 1;
-        } else if (screenChanged === true || step.action === "open_app") {
+          if (!ALLOW_RETRY_AFTER_FAIL.has(step.action)) {
+            const fails = task.failedFingerprints ?? [];
+            if (!fails.includes(fp)) fails.push(fp);
+            task.failedFingerprints = fails.slice(-15);
+          }
+        } else if (SCREEN_MUTATION_ACTIONS.has(step.action) && screenChanged === false) {
+          task.stuckCount = (task.stuckCount ?? 0) + 1;
+        } else if (screenChanged === true || step.action === "open_app" || step.action === "open_url" || step.action === "read_screen") {
           task.stuckCount = 0;
+          // Screen changed or refreshed — previously failed node IDs may now be valid again
+          task.failedFingerprints = [];
         }
 
-        if (activePkg && activePkg !== "com.nectrra.vesta" && (step.action === "open_app" || !task.targetPackage)) {
+        if (activePkg && activePkg !== "com.nectrra.vesta" && (step.action === "open_app" || step.action === "open_url" || !task.targetPackage)) {
           task.targetPackage = activePkg;
         }
         this.pendingScreenImage = step.action === "look_screen" && ok && img && img.length <= 350_000 ? img : null;
 
         if (ok && IDEMPOTENT_ACTIONS.has(step.action)) {
-          const fp = actionFingerprint(step);
           const fps = task.succeededFingerprints ?? [];
           if (!fps.includes(fp)) fps.push(fp);
           task.succeededFingerprints = fps.slice(-20);
@@ -952,6 +970,7 @@ export class VestaSessionDO extends DurableObject<Env> {
       pendingStep: null,
       awaitingApprovalId: null,
       succeededFingerprints: [],
+      failedFingerprints: [],
       observations: [],
       startedAt: now,
     };
@@ -1074,6 +1093,7 @@ export class VestaSessionDO extends DurableObject<Env> {
         fg.command = `${fg.command} (UPDATED INSTRUCTION: ${input})`;
         fg.pendingStep = null;
         fg.stuckCount = 0;
+        fg.failedFingerprints = [];
         fg.lastActivityAt = Date.now();
         this.setKv("foreground_task", fg);
         this.pushHistory("user", "task", input);
@@ -1093,6 +1113,7 @@ export class VestaSessionDO extends DurableObject<Env> {
         restored.lastActivityAt = Date.now();
         restored.stuckCount = 0;
         restored.succeededFingerprints = restored.succeededFingerprints ?? [];
+        restored.failedFingerprints = [];
         this.setKv("foreground_task", restored);
         this.emitQueueUpdate();
         this.broadcast(makeEnvelope("CHAT_REPLY", { text: `Resuming "${restored.title}".`, spokenText: "Resuming task.", spokenSummary: "Resuming task.", mode: "RESUME_PAUSED", latencyMs: decision.latencyMs }));
@@ -1270,6 +1291,28 @@ export class VestaSessionDO extends DurableObject<Env> {
       return;
     }
 
+    // Hard block against looping the exact same failed click_node/action!
+    const failedFps = task.failedFingerprints ?? [];
+    if (!ALLOW_RETRY_AFTER_FAIL.has(step.action) && failedFps.includes(fp)) {
+      this.logAudit("FAIL_LOOP_BLOCKED", 0, `Blocked repeating failed step: ${fp.slice(0, 100)}`);
+      task.observations.push({
+        stepId: step.stepId,
+        title: step.title,
+        driver: step.driver,
+        action: step.action,
+        ok: false,
+        latencyMs: 0,
+        detail: `BLOCKED: "${step.title}" already failed on this screen. Do NOT repeat it — call read_screen, click_text, open_url (e.g. YouTube search URL), look_screen, or ask_user.`,
+      });
+      task.stuckCount = (task.stuckCount ?? 0) + 1;
+      task.stepCount += 1;
+      task.pendingStep = null;
+      task.lastActivityAt = Date.now();
+      this.setKv("foreground_task", task);
+      await this.runLoopTick(task);
+      return;
+    }
+
     task.pendingStep = step;
     task.lastActivityAt = Date.now();
     this.setKv("foreground_task", task);
@@ -1344,8 +1387,9 @@ export default {
       return Response.json({
         ok: true,
         service: "vesta-core-edge",
-        version: "1.0.0",
+        version: "1.0.1",
         features: [
+          "failed-action-blocker",
           "hedged-dual-vendor-race",
           "ack-and-state-sync",
           "fifo-command-intake",
@@ -1365,6 +1409,6 @@ export default {
       const sessionKey = url.searchParams.get("session") || "primary";
       return env.VESTA_SESSION.get(env.VESTA_SESSION.idFromName(sessionKey)).fetch(request);
     }
-    return new Response("VESTA | NECTRRA Edge Orchestrator v1.0", { status: 200 });
+    return new Response("VESTA | NECTRRA Edge Orchestrator v1.0.1", { status: 200 });
   },
 } satisfies ExportedHandler<Env>;

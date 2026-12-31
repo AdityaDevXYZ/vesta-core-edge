@@ -1,5 +1,7 @@
 export type OutgoingType =
   | "READY"
+  | "ACK"
+  | "STATE_SYNC"
   | "STATE_UPDATE"
   | "STEP_UPDATE"
   | "ACTION_REQUEST"
